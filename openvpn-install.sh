@@ -4168,9 +4168,10 @@ function addMfaServerConfig() {
 
 	{
 		echo "$MFA_MARKER_BEGIN"
-		# Map the PAM prompts to the credentials: "Verification code" <- authenticator
-		# code (OTP), "Password" <- MFA password
-		echo "plugin $plugin \"openvpn Verification OTP Password PASSWORD\""
+		# Map the PAM prompts to the credentials: "login:" <- user name, "Verification
+		# code" <- authenticator code (OTP), "Password" <- MFA password. Every prompt
+		# must be mapped, otherwise the plugin fails with "Conversation error".
+		echo "plugin $plugin \"openvpn login USERNAME Verification OTP Password PASSWORD\""
 		# Token for the hourly renegotiation so users are not asked for a fresh code
 		echo "auth-gen-token"
 		if [[ ! $existing_script_security =~ ^[0-9]+$ ]] || [[ $existing_script_security -lt 2 ]]; then
@@ -4441,9 +4442,10 @@ function enableMfa() {
 	log_info "Login: username = client name, password = the MFA password, then the 6-digit authenticator code in its own field."
 }
 
-# True when MFA was set up with the older "password+code in one field" format
+# True when MFA was set up with an older login format ("password+code in one
+# field", or the first separate-field version that lacked the user-name mapping)
 function isMfaLegacyConfig() {
-	isMfaEnabled && ! grep -qF 'Verification OTP Password PASSWORD' /etc/openvpn/server/server.conf
+	isMfaEnabled && ! grep -qF 'openvpn login USERNAME Verification OTP Password PASSWORD' /etc/openvpn/server/server.conf
 }
 
 # Move an older MFA setup to the separate "Authenticator code" field.
