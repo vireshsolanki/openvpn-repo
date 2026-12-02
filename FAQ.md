@@ -18,7 +18,7 @@ You can, of course, it's even recommended, update the `openvpn` package with you
 
 This keeps your certificates but restarts OpenVPN, and every client gets a new `.ovpn` file plus a `<name>-mfa.txt` with its password and authenticator secret. Clients must import the new `.ovpn` and add the secret to their authenticator app before they can connect again. `./openvpn-install.sh server mfa disable` goes back to certificate-only login.
 
-To log in, use the client name as the username and `<MFA password><6-digit code>` as the password, for example `Hunter2pass482913`.
+To log in, your VPN app asks for three things: the client name as the username, the MFA password, and the 6-digit code from the authenticator app (its own field). The username is the client name, never the password.
 
 ---
 
@@ -37,7 +37,7 @@ The new secret and/or password is written to `alice-mfa.txt`, and any open sessi
 
 **Q:** MFA logins are rejected even though the password and code look right.
 
-**A:** Check that the server clock is accurate (`timedatectl`, NTP enabled): codes depend on the time. A code can only be used once and there is a rate limit of 3 attempts per 30 seconds per client, so wait for the next code and try again. MFA is not supported on Amazon Linux 2023.
+**A:** First check the username field: it must be the client name (for example `alice`), not the password. Then check that the server clock is accurate (`timedatectl`, NTP enabled): codes depend on the time. A code can only be used once and there is a rate limit of 3 attempts per 30 seconds per client, so wait for the next code and try again. MFA is not supported on Amazon Linux 2023.
 
 ---
 

@@ -38,8 +38,8 @@ else
 	CLIENT_IPV6="n"
 fi
 
-# MFA: build an --auth-user-pass file (username = client name, password =
-# static password + current TOTP code) from the credentials the server published
+# MFA: build an --auth-user-pass file (username = client name, then the password
+# and the current TOTP code in one SCRV1 line) from the credentials the server published
 # Usage: mfa_auth_args <client> [bad-code|bad-password]; sets MFA_AUTH_ARGS
 MFA_AUTH_ARGS=()
 mfa_auth_args() {
@@ -54,7 +54,9 @@ mfa_auth_args() {
 	bad-code) code=$(printf '%06d' $(((10#$code + 500000) % 1000000))) ;;
 	bad-password) pw="not-the-password" ;;
 	esac
-	printf '%s\n%s%s\n' "$client" "$pw" "$code" >"/tmp/auth-$client"
+	# Same wire format a GUI client sends for a static challenge: the password and
+	# the authenticator code travel as SCRV1:<base64 password>:<base64 code>
+	printf '%s\nSCRV1:%s:%s\n' "$client" "$(printf '%s' "$pw" | base64 -w0)" "$(printf '%s' "$code" | base64 -w0)" >"/tmp/auth-$client"
 	chmod 600 "/tmp/auth-$client"
 	MFA_AUTH_ARGS=(--auth-user-pass "/tmp/auth-$client")
 }

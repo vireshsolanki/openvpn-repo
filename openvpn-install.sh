@@ -3767,7 +3767,8 @@ persist-key
 persist-tun"
 		[[ $AUTH_MODE == "pki" ]] && echo "remote-cert-tls server
 verify-x509-name $SERVER_NAME name"
-		[[ $MFA == "y" ]] && echo "auth-user-pass"
+		[[ $MFA == "y" ]] && echo "auth-user-pass
+static-challenge \"$MFA_CHALLENGE_TEXT\" 1"
 		echo "auth $HMAC_ALG
 auth-nocache
 cipher $CIPHER
@@ -3991,10 +3992,12 @@ function getAuthMode() {
 # MFA (per-client password + TOTP) helpers
 # =============================================================================
 # Login model: username = client name (must equal the certificate CN), password =
-# "<static password><6-digit authenticator code>". OpenVPN's bundled PAM plugin
-# hands the credentials to /etc/pam.d/openvpn, which checks the TOTP code with
-# pam_google_authenticator and the static password with pam_exec (mfa-auth.sh).
-# The certificate is still required, so the full chain is cert + password + TOTP.
+# the client's MFA password, and a separate "Authenticator code" field (OpenVPN
+# static challenge, shown by OpenVPN Connect, OpenVPN GUI, Tunnelblick and the CLI).
+# OpenVPN's bundled PAM plugin hands the credentials to /etc/pam.d/openvpn, which
+# checks the TOTP code with pam_google_authenticator and the static password with
+# pam_exec (mfa-auth.sh). The certificate is still required, so the full chain is
+# cert + password + TOTP.
 #
 # Secrets never go through log_* / run_cmd: those write to openvpn-install.log.
 readonly MFA_MARKER_BEGIN="# BEGIN openvpn-install MFA"
@@ -4002,6 +4005,7 @@ readonly MFA_MARKER_END="# END openvpn-install MFA"
 readonly MFA_DIR="/etc/openvpn/server/mfa"
 readonly MFA_SCRIPTS_DIR="/etc/openvpn/server/scripts"
 readonly MFA_PAM_FILE="/etc/pam.d/openvpn"
+readonly MFA_CHALLENGE_TEXT="Authenticator code (6 digits)"
 
 # True when MFA is enabled (the marker block in server.conf is the source of truth)
 function isMfaEnabled() {
@@ -4127,12 +4131,14 @@ function writeMfaServerFiles() {
 	EOF
 	run_cmd "Setting MFA script permissions" chmod 755 "$MFA_SCRIPTS_DIR/mfa-auth.sh" "$MFA_SCRIPTS_DIR/mfa-verify-cn.sh"
 
-	# 1) validate user name, 2) check TOTP (strips the trailing 6 digits and forwards
-	# the rest as the password), 3) check the static password
+	# 1) validate user name, 2) check the TOTP code (prompt "Verification code",
+	# answered from the static-challenge response by the plugin's OTP mapping),
+	# 3) check the static password (prompt "Password"). The TOTP check goes first so
+	# its rate limit and replay protection also cover wrong-password guesses.
 	cat >"$MFA_PAM_FILE" <<-EOF
 		#%PAM-1.0
 		auth    requisite  pam_exec.so quiet $MFA_SCRIPTS_DIR/mfa-auth.sh user
-		auth    requisite  pam_google_authenticator.so secret=$MFA_DIR/\${USER}.totp user=$owner forward_pass
+		auth    requisite  pam_google_authenticator.so secret=$MFA_DIR/\${USER}.totp user=$owner
 		auth    required   pam_exec.so quiet expose_authtok $MFA_SCRIPTS_DIR/mfa-auth.sh pass
 		account required   pam_permit.so
 	EOF
@@ -4162,7 +4168,9 @@ function addMfaServerConfig() {
 
 	{
 		echo "$MFA_MARKER_BEGIN"
-		echo "plugin $plugin openvpn"
+		# Map the PAM prompts to the credentials: "Verification code" <- authenticator
+		# code (OTP), "Password" <- MFA password
+		echo "plugin $plugin \"openvpn Verification OTP Password PASSWORD\""
 		# Token for the hourly renegotiation so users are not asked for a fresh code
 		echo "auth-gen-token"
 		if [[ ! $existing_script_security =~ ^[0-9]+$ ]] || [[ $existing_script_security -lt 2 ]]; then
@@ -4178,14 +4186,15 @@ function removeMfaServerConfig() {
 	sed -i "/^${MFA_MARKER_BEGIN}\$/,/^${MFA_MARKER_END}\$/d" /etc/openvpn/server/server.conf
 }
 
-# Turn auth-user-pass on/off in the client template (used for new .ovpn files)
+# Turn auth-user-pass + the separate "Authenticator code" field on/off in the
+# client template (used for new .ovpn files)
 # Usage: setClientTemplateMfa on|off
 function setClientTemplateMfa() {
 	local template=/etc/openvpn/server/client-template.txt
 	[[ -f $template ]] || return 0
-	sed -i '/^auth-user-pass$/d' "$template"
+	sed -i -e '/^auth-user-pass$/d' -e '/^static-challenge /d' "$template"
 	if [[ $1 == "on" ]]; then
-		sed -i 's/^auth-nocache$/auth-user-pass\nauth-nocache/' "$template"
+		sed -i "s/^auth-nocache\$/auth-user-pass\nstatic-challenge \"$MFA_CHALLENGE_TEXT\" 1\nauth-nocache/" "$template"
 	fi
 }
 
@@ -4294,10 +4303,10 @@ function writeMfaEnrollmentFile() {
 		{
 			echo "OpenVPN MFA enrollment for client: $client"
 			echo ""
-			echo "Login to the VPN with:"
-			echo "  Username: $client"
-			echo "  Password: <your MFA password><current 6-digit code from your authenticator app>"
-			echo "  e.g. password 'Hunter2pass' and code 482913 -> Hunter2pass482913"
+			echo "Login to the VPN with (your VPN app shows these as separate fields):"
+			echo "  Username: $client   <- always the client name, never the password"
+			echo "  Password: your MFA password"
+			echo "  Authenticator code: the current 6-digit code from your authenticator app"
 			if [[ -n $MFA_ENROLL_PASSWORD ]]; then
 				echo ""
 				if [[ $MFA_ENROLL_GENERATED == "y" ]]; then
@@ -4382,8 +4391,14 @@ function enableMfa() {
 	local -a clients
 
 	log_header "Enable MFA"
-	isMfaEnabled && log_fatal "MFA is already enabled on this server."
 	mfaSupportedOrFatal
+	if isMfaEnabled; then
+		if isMfaLegacyConfig; then
+			upgradeMfaConfig
+			return 0
+		fi
+		log_fatal "MFA is already enabled on this server."
+	fi
 
 	if [[ $CONTINUE != "y" ]]; then
 		log_warn "This restarts OpenVPN (connected clients are dropped)."
@@ -4423,7 +4438,51 @@ function enableMfa() {
 
 	log_success "MFA enabled for $count client(s)."
 	log_info "Each client has a new .ovpn and a <name>-mfa.txt with its password and authenticator secret."
-	log_info "Login: username = client name, password = <MFA password><6-digit code>."
+	log_info "Login: username = client name, password = the MFA password, then the 6-digit authenticator code in its own field."
+}
+
+# True when MFA was set up with the older "password+code in one field" format
+function isMfaLegacyConfig() {
+	isMfaEnabled && ! grep -qF 'Verification OTP Password PASSWORD' /etc/openvpn/server/server.conf
+}
+
+# Move an older MFA setup to the separate "Authenticator code" field.
+# Existing passwords and authenticator secrets stay valid: users only need the
+# new .ovpn (nothing to re-scan).
+function upgradeMfaConfig() {
+	local client backup
+	local -a clients
+
+	log_info "MFA is enabled with the older single-field login format. Upgrading to a separate authenticator-code field..."
+	if [[ $CONTINUE != "y" ]]; then
+		log_warn "This restarts OpenVPN (connected clients are dropped) and regenerates every client's .ovpn."
+		log_warn "Passwords and authenticator secrets are kept. Clients just need the new .ovpn."
+		read -rp "Continue? [y/n]: " -e -i n CONTINUE
+		if [[ $CONTINUE != "y" ]]; then
+			log_info "Aborted."
+			return 0
+		fi
+	fi
+
+	backup="/etc/openvpn/server/server.conf.bak-mfa-$(date +%Y%m%d-%H%M%S)"
+	run_cmd_fatal "Backing up server.conf" cp -p /etc/openvpn/server/server.conf "$backup"
+	log_info "server.conf backed up to $backup"
+
+	writeMfaServerFiles
+	removeMfaServerConfig
+	addMfaServerConfig
+	setClientTemplateMfa on
+
+	mapfile -t clients < <(getActiveClients)
+	for client in "${clients[@]}"; do
+		is_valid_client_name "$client" || continue
+		log_info "Regenerating $client.ovpn..."
+		writeClientConfig "$client"
+	done
+
+	restartOpenVPNChecked "$backup"
+	log_success "MFA upgraded. Give each client its new .ovpn."
+	log_info "Login: username = client name, password = the MFA password, then the 6-digit authenticator code in its own field."
 }
 
 # Disable MFA (certificate-only authentication again)
@@ -4990,7 +5049,7 @@ $CLIENT_FINGERPRINT
 		writeMfaEnrollmentFile "$CLIENT" "$GENERATED_CONFIG_PATH"
 		clearMfaEnrollment
 		log_success "MFA enrollment details were written to $GENERATED_MFA_PATH."
-		log_info "Login: username = $CLIENT, password = <MFA password><6-digit authenticator code>."
+		log_info "Login: username = $CLIENT, password = the MFA password, then the 6-digit authenticator code in its own field."
 	fi
 }
 

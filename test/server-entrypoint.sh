@@ -211,11 +211,13 @@ if [ "$MFA" = "y" ]; then
 	SCRIPTS=/etc/openvpn/server/scripts
 	mfa_check "PAM file exists" test -f /etc/pam.d/openvpn
 	mfa_check "MFA marker block in server.conf" grep -qxF "# BEGIN openvpn-install MFA" /etc/openvpn/server/server.conf
-	mfa_check "PAM plugin loaded in server.conf" grep -q "^plugin .*openvpn-plugin-auth-pam.so openvpn" /etc/openvpn/server/server.conf
+	mfa_check "PAM plugin loaded in server.conf (OTP mapping)" grep -q '^plugin .*openvpn-plugin-auth-pam.so "openvpn Verification OTP Password PASSWORD"' /etc/openvpn/server/server.conf
 	mfa_check "auth-gen-token set" grep -qx "auth-gen-token" /etc/openvpn/server/server.conf
 	mfa_check "client-connect CN check set" grep -q "^client-connect $SCRIPTS/mfa-verify-cn.sh" /etc/openvpn/server/server.conf
 	mfa_check "client template has auth-user-pass" grep -qx "auth-user-pass" /etc/openvpn/server/client-template.txt
 	mfa_check "client .ovpn has auth-user-pass" grep -qx "auth-user-pass" /root/testclient.ovpn
+	mfa_check "client template has the separate authenticator-code field" grep -q '^static-challenge "Authenticator code' /etc/openvpn/server/client-template.txt
+	mfa_check "client .ovpn has the separate authenticator-code field" grep -q '^static-challenge "Authenticator code' /root/testclient.ovpn
 	mfa_check "TOTP secret exists" test -s /etc/openvpn/server/mfa/testclient.totp
 	mfa_check "password hash exists" test -s /etc/openvpn/server/mfa/testclient.pass
 	mfa_check "password stored hashed (SHA-512 crypt)" grep -q '^\$6\$' /etc/openvpn/server/mfa/testclient.pass

@@ -408,14 +408,19 @@ With MFA on, a stolen `.ovpn` file is not enough to connect. Every client needs 
 
 For each client the script writes `<name>-mfa.txt` next to the `.ovpn` file (and `<name>-mfa.png`, a QR code, when `qrencode` is installed). Scan the QR code or type in the secret, then delete the file.
 
-When connecting, the OpenVPN client asks for a username and password:
+When connecting, the OpenVPN client shows three fields:
 
-- **Username**: the client name (it must match the certificate)
-- **Password**: your MFA password followed directly by the current code, for example `Hunter2pass482913`
+- **Username**: the client name (it must match the certificate). This is *not* the password.
+- **Password**: your MFA password
+- **Authenticator code**: the current 6-digit code from your authenticator app
+
+OpenVPN Connect (Windows, macOS, iOS, Android), OpenVPN GUI (Windows) and Tunnelblick (macOS) show the code as its own box. The Linux command-line client asks for it right after the password.
 
 Notes:
 
 - Enabling MFA on an existing server restarts OpenVPN and gives every client a new `.ovpn`. Clients must import it and enroll before they can connect again.
+- Running `server mfa enable` on a server that has the older single-field MFA setup upgrades it in place: passwords and authenticator secrets are kept, clients only need the new `.ovpn`.
+- A client that cannot show the authenticator-code field (very old or minimal OpenVPN apps) cannot log in.
 - Secrets are checked on the server. Passwords are stored as SHA-512 hashes, never in clear text.
 - The server clock must be accurate (use NTP), otherwise codes are rejected.
 - Not available on Amazon Linux 2023 (no authenticator PAM module is packaged for it).
