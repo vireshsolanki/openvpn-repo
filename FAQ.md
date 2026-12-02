@@ -8,6 +8,39 @@ You can, of course, it's even recommended, update the `openvpn` package with you
 
 ---
 
+**Q:** How do I turn on MFA (password + authenticator app)?
+
+**A:** For a new server, add `--mfa` to the install command. For a server that is already running:
+
+```bash
+./openvpn-install.sh server mfa enable
+```
+
+This keeps your certificates but restarts OpenVPN, and every client gets a new `.ovpn` file plus a `<name>-mfa.txt` with its password and authenticator secret. Clients must import the new `.ovpn` and add the secret to their authenticator app before they can connect again. `./openvpn-install.sh server mfa disable` goes back to certificate-only login.
+
+To log in, use the client name as the username and `<MFA password><6-digit code>` as the password, for example `Hunter2pass482913`.
+
+---
+
+**Q:** A user lost their phone or forgot their MFA password. What now?
+
+**A:** Reset their credentials. Without options both are reset; use `--totp` or `--password` to reset only one:
+
+```bash
+./openvpn-install.sh client reset-mfa alice
+./openvpn-install.sh client reset-mfa alice --totp
+```
+
+The new secret and/or password is written to `alice-mfa.txt`, and any open session for that client is disconnected.
+
+---
+
+**Q:** MFA logins are rejected even though the password and code look right.
+
+**A:** Check that the server clock is accurate (`timedatectl`, NTP enabled): codes depend on the time. A code can only be used once and there is a rate limit of 3 attempts per 30 seconds per client, so wait for the next code and try again. MFA is not supported on Amazon Linux 2023.
+
+---
+
 **Q:** How do I renew certificates before they expire?
 
 **A:** Use the CLI commands to renew certificates:
@@ -89,6 +122,18 @@ down /usr/share/openvpn/contrib/pull-resolv-conf/client.down
 **A:** If firewalld is active, the script uses `firewall-cmd --permanent` to configure port, masquerade, and rich rules. Otherwise, iptables rules are saved at `/etc/iptables/add-openvpn-rules.sh` and `/etc/iptables/rm-openvpn-rules.sh`, managed by `/etc/systemd/system/iptables-openvpn.service`.
 
 Sysctl options are at `/etc/sysctl.d/99-openvpn.conf`
+
+`add-openvpn-rules.sh` only inserts a rule when an identical one is not already present, so it is safe to re-run and safe to run next to another firewall manager (`netfilter-persistent`, a hand-rolled `iptables-restore` unit, ...). If you do run a second persistence layer, make sure it is not *also* deleting these rules on stop/reload.
+
+---
+
+**Q:** After connecting, clients get no internet at all (or lose it after the server reboots).
+
+**A:** Almost always the NAT/`MASQUERADE` rule is missing. Check with `iptables -t nat -S POSTROUTING` - you should see a line for the VPN subnet out your main NIC. If it's gone:
+
+- Re-apply: `systemctl restart iptables-openvpn` (or `sh /etc/iptables/add-openvpn-rules.sh`).
+- If it disappears again on reboot, a second firewall manager is fighting `iptables-openvpn.service`. Pick one: keep `iptables-openvpn.service` and disable the other, or disable `iptables-openvpn.service` and let your `iptables-restore`/`netfilter-persistent` rules (which must then include the OpenVPN rules) be the single source of truth.
+- On AWS/GCP, also confirm the instance's source/destination check is disabled and the security group allows the traffic.
 
 ---
 
@@ -195,7 +240,7 @@ So for example - here it would route all traffic of `10.0.0.0/8` to the VPN. And
 
 **Q:** How do I configure split-tunnel mode on the server (route only specific networks through VPN for all clients)?
 
-**A:** By default, the script configures full-tunnel mode where all client traffic goes through the VPN. To configure split-tunnel (only specific networks routed through VPN), edit `/etc/openvpn/server/server.conf`:
+**A:** The easiest way is at install time: `--split-tunnel --route <cidr>` (repeatable) or `--routes <cidr,cidr>`, optionally with `--dns none` to leave the clients' own resolver in place. To switch an existing server over, edit `/etc/openvpn/server/server.conf`:
 
 1. Remove or comment out the redirect-gateway line:
 

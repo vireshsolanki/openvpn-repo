@@ -38,9 +38,31 @@ else
 	CLIENT_IPV6="n"
 fi
 
+# MFA: build an --auth-user-pass file (username = client name, password =
+# static password + current TOTP code) from the credentials the server published
+# Usage: mfa_auth_args <client> [bad-code|bad-password]; sets MFA_AUTH_ARGS
+MFA_AUTH_ARGS=()
+mfa_auth_args() {
+	local client="$1" tweak="${2:-}" code pw
+	MFA_AUTH_ARGS=()
+	[ "${MFA:-n}" = "y" ] || return 0
+	# shellcheck source=/dev/null
+	source "/shared/mfa-$client.env"
+	code=$(oathtool --totp -b "$MFA_SECRET")
+	pw="$MFA_PASSWORD"
+	case "$tweak" in
+	bad-code) code=$(printf '%06d' $(((10#$code + 500000) % 1000000))) ;;
+	bad-password) pw="not-the-password" ;;
+	esac
+	printf '%s\n%s%s\n' "$client" "$pw" "$code" >"/tmp/auth-$client"
+	chmod 600 "/tmp/auth-$client"
+	MFA_AUTH_ARGS=(--auth-user-pass "/tmp/auth-$client")
+}
+
 # Connect to VPN
 echo "Connecting to OpenVPN server..."
-openvpn --config /shared/client.ovpn --daemon --log /var/log/openvpn.log
+mfa_auth_args testclient
+openvpn --config /shared/client.ovpn "${MFA_AUTH_ARGS[@]}" --daemon --log /var/log/openvpn.log
 
 # Wait for connection
 echo "Waiting for VPN connection..."
@@ -165,9 +187,33 @@ echo "Disconnecting current VPN connection..."
 pkill openvpn || true
 sleep 2
 
+# MFA: a wrong authenticator code or a wrong password must be rejected even
+# though the certificate is valid
+if [ "${MFA:-n}" = "y" ]; then
+	echo ""
+	echo "=== Testing MFA rejections ==="
+	for tweak in bad-code bad-password; do
+		mfa_auth_args testclient "$tweak"
+		timeout 30 openvpn --config /shared/client.ovpn "${MFA_AUTH_ARGS[@]}" --log "/var/log/openvpn-mfa-$tweak.log" || true
+		if grep -q "AUTH_FAILED" "/var/log/openvpn-mfa-$tweak.log"; then
+			echo "PASS: Server rejected login with $tweak"
+		else
+			echo "FAIL: Server did not reject login with $tweak"
+			tail -20 "/var/log/openvpn-mfa-$tweak.log"
+			exit 1
+		fi
+		if ip addr show tun0 2>/dev/null | grep -q "inet "; then
+			echo "FAIL: tun0 is up after login with $tweak"
+			exit 1
+		fi
+	done
+	echo "=== MFA rejections verified ==="
+fi
+
 # Connect with revoke test client
 echo "Connecting with '$REVOKE_CLIENT' certificate..."
-openvpn --config "/shared/$REVOKE_CLIENT.ovpn" --daemon --log /var/log/openvpn-revoke.log
+mfa_auth_args "$REVOKE_CLIENT"
+openvpn --config "/shared/$REVOKE_CLIENT.ovpn" "${MFA_AUTH_ARGS[@]}" --daemon --log /var/log/openvpn-revoke.log
 
 # Wait for connection
 echo "Waiting for VPN connection with revoke test client..."
@@ -228,7 +274,8 @@ done
 # Try to reconnect with the now-revoked certificate (should fail)
 echo "Attempting to reconnect with revoked certificate (should fail)..."
 rm -f /var/log/openvpn-revoke-fail.log
-openvpn --config "/shared/$REVOKE_CLIENT.ovpn" --daemon --log /var/log/openvpn-revoke-fail.log
+mfa_auth_args "$REVOKE_CLIENT"
+openvpn --config "/shared/$REVOKE_CLIENT.ovpn" "${MFA_AUTH_ARGS[@]}" --daemon --log /var/log/openvpn-revoke-fail.log
 
 # Wait and check if connection fails
 # The connection should fail due to certificate being revoked
@@ -303,7 +350,8 @@ echo "New client config found!"
 # Connect with the new certificate
 echo "Connecting with new '$REVOKE_CLIENT' certificate..."
 rm -f /var/log/openvpn-new.log
-openvpn --config "/shared/$REVOKE_CLIENT-new.ovpn" --daemon --log /var/log/openvpn-new.log
+mfa_auth_args "$REVOKE_CLIENT"
+openvpn --config "/shared/$REVOKE_CLIENT-new.ovpn" "${MFA_AUTH_ARGS[@]}" --daemon --log /var/log/openvpn-new.log
 
 # Wait for connection
 echo "Waiting for VPN connection with new certificate..."
@@ -365,7 +413,8 @@ sleep 2
 
 # Connect with passphrase-protected client using --askpass
 echo "Connecting with '$PASSPHRASE_CLIENT' certificate (passphrase-protected)..."
-openvpn --config "/shared/$PASSPHRASE_CLIENT.ovpn" --askpass "/shared/$PASSPHRASE_CLIENT.pass" --daemon --log /var/log/openvpn-passphrase.log
+mfa_auth_args "$PASSPHRASE_CLIENT"
+openvpn --config "/shared/$PASSPHRASE_CLIENT.ovpn" "${MFA_AUTH_ARGS[@]}" --askpass "/shared/$PASSPHRASE_CLIENT.pass" --daemon --log /var/log/openvpn-passphrase.log
 
 # Wait for connection
 echo "Waiting for VPN connection with passphrase-protected client..."
