@@ -1,10 +1,20 @@
-# openvpn-install
-
-[![Say Thanks!](https://img.shields.io/badge/Say%20Thanks-!-1EAEDB.svg)](https://saythanks.io/to/angristan)
+# openvpn-repo
 
 OpenVPN installer for Debian, Ubuntu, Fedora, openSUSE, CentOS, Amazon Linux, Arch Linux, Oracle Linux, Rocky Linux and AlmaLinux.
 
 This script will let you setup and manage your own secure VPN server in just a few seconds.
+
+## Credits
+
+This project is built on [angristan/openvpn-install](https://github.com/angristan/openvpn-install) by Stanislas Lange (angristan) and its contributors, which in turn started from [Nyr/openvpn-install](https://github.com/Nyr/openvpn-install). The installer, certificate management, hardened defaults and distribution support are their work. Thank you. If you find this useful, you can [say thanks to angristan](https://saythanks.io/to/angristan).
+
+What we added on top:
+
+- **MFA**: a personal password plus an authenticator code (TOTP) on top of the client certificate, with a separate code field in OpenVPN Connect, OpenVPN GUI and Tunnelblick. See [MFA](#mfa-password--authenticator-app)
+- **MFA for existing servers**: `server mfa enable|disable` without reinstalling or reissuing certificates, and `client reset-mfa` for a lost phone or password
+- **Split tunnel**: route only the networks you choose through the VPN (`--split-tunnel`, `--route`)
+- **No pushed DNS** (`--dns none`): clients keep their own resolver
+- **Re-runnable iptables rules**: the firewall scripts check before inserting, so a boot-time race no longer removes NAT
 
 ## What is this?
 
@@ -102,7 +112,7 @@ To be noted:
 First, download the script on your server and make it executable:
 
 ```bash
-curl -O https://raw.githubusercontent.com/angristan/openvpn-install/master/openvpn-install.sh
+curl -O https://raw.githubusercontent.com/vireshsolanki/openvpn-repo/master/openvpn-install.sh
 chmod +x openvpn-install.sh
 ```
 
@@ -120,7 +130,7 @@ This will guide you through installation and client management.
 
 In your home directory, you will have `.ovpn` files. These are the client configuration files. Download them from your server (using `scp` for example) and connect using your favorite OpenVPN client.
 
-If you have any question, head to the [FAQ](#faq) first. And if you need help, you can open a [discussion](https://github.com/angristan/openvpn-install/discussions). Please search existing issues and discussions first.
+If you have any question, head to the [FAQ](#faq) first. And if you need help, you can open an [issue](https://github.com/vireshsolanki/openvpn-repo/issues). Please search existing issues first.
 
 ### CLI Mode
 
@@ -279,7 +289,7 @@ The `install` command supports many options for customization:
 ./openvpn-install.sh install --routes 10.0.0.0/8,fd00::/64
 
 # Split tunnel to reach a cloud VPC, leaving the client's DNS and internet untouched
-./openvpn-install.sh install --split-tunnel --route 10.192.0.0/16 --dns none
+./openvpn-install.sh install --split-tunnel --route 10.0.0.0/16 --dns none
 
 # Enable dual-stack (IPv4 + IPv6) for clients
 ./openvpn-install.sh install --client-ipv4 --client-ipv6
@@ -424,12 +434,6 @@ Notes:
 - Secrets are checked on the server. Passwords are stored as SHA-512 hashes, never in clear text.
 - The server clock must be accurate (use NTP), otherwise codes are rejected.
 - Not available on Amazon Linux 2023 (no authenticator PAM module is packaged for it).
-
-## Fork
-
-This script is based on the great work of [Nyr and its contributors](https://github.com/Nyr/openvpn-install).
-
-Since 2016, the two scripts have diverged and are not alike anymore, especially under the hood. The main goal of the script was enhanced security. But since then, the script has been completely rewritten and a lot a features have been added. The script is only compatible with recent distributions though, so if you need to use a very old server or client, I advise using Nyr's script.
 
 ## FAQ
 
@@ -740,8 +744,4 @@ You can [say thanks](https://saythanks.io/to/angristan) if you want!
 
 Many thanks to the [contributors](https://github.com/Angristan/OpenVPN-install/graphs/contributors) and Nyr's original work.
 
-This project is under the [MIT Licence](https://raw.githubusercontent.com/Angristan/openvpn-install/master/LICENSE)
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=angristan/openvpn-install&type=Date)](https://star-history.com/#angristan/openvpn-install&Date)
+This project is under the [MIT Licence](LICENSE)

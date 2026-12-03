@@ -4,7 +4,8 @@
 # SC2034: Variables used indirectly or exported for subprocesses
 
 # Secure OpenVPN server installer for Debian, Ubuntu, CentOS, Amazon Linux 2023, Fedora, Oracle Linux, Arch Linux, Rocky Linux and AlmaLinux.
-# https://github.com/angristan/openvpn-install
+# https://github.com/vireshsolanki/openvpn-repo
+# Based on https://github.com/angristan/openvpn-install (MIT), which started from https://github.com/Nyr/openvpn-install
 
 # Configuration constants
 readonly DEFAULT_CERT_VALIDITY_DURATION_DAYS=3650 # 10 years
@@ -2414,7 +2415,7 @@ function prepare_network_config() {
 
 function installQuestions() {
 	log_header "OpenVPN Installer"
-	log_prompt "The git repository is available at: https://github.com/angristan/openvpn-install"
+	log_prompt "The git repository is available at: https://github.com/vireshsolanki/openvpn-repo"
 
 	log_prompt "I need to ask you a few questions before starting the setup."
 	log_prompt "You can leave the default options and just press enter if you are okay with them."
@@ -2788,7 +2789,7 @@ function installQuestions() {
 	log_prompt "Do you want to customize encryption settings?"
 	log_prompt "Unless you know what you're doing, you should stick with the default parameters provided by the script."
 	log_prompt "Note that whatever you choose, all the choices presented in the script are safe (unlike OpenVPN's defaults)."
-	log_prompt "See https://github.com/angristan/openvpn-install#security-and-encryption to learn more."
+	log_prompt "See https://github.com/vireshsolanki/openvpn-repo#security-and-encryption to learn more."
 	log_menu ""
 	until [[ $CUSTOMIZE_ENC =~ (y|n) ]]; do
 		read -rp "Customize encryption settings? [y/n]: " -e -i n CUSTOMIZE_ENC
@@ -5548,7 +5549,7 @@ function manageMenu() {
 	local menu_option
 
 	log_header "OpenVPN Management"
-	log_prompt "The git repository is available at: https://github.com/angristan/openvpn-install"
+	log_prompt "The git repository is available at: https://github.com/vireshsolanki/openvpn-repo"
 	log_success "OpenVPN is already installed."
 	log_menu ""
 	log_prompt "What do you want to do?"
