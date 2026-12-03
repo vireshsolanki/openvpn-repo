@@ -128,7 +128,9 @@ The easiest way to get started is the interactive menu:
 
 This will guide you through installation and client management.
 
-In your home directory, you will have `.ovpn` files. These are the client configuration files. Download them from your server (using `scp` for example) and connect using your favorite OpenVPN client.
+Each client gets its own folder in your home directory, for example `~/openvpn-clients/alice/`, containing `alice.ovpn` (and, with MFA, `alice-mfa.txt` and `alice-mfa.png`). Download the files from your server (using `scp` for example) and connect using your favorite OpenVPN client.
+
+Running `./openvpn-install.sh` without any command opens a guided menu. During installation it asks, among other things, for full or split tunnel and whether to enable MFA.
 
 If you have any question, head to the [FAQ](#faq) first. And if you need help, you can open an [issue](https://github.com/vireshsolanki/openvpn-repo/issues). Please search existing issues first.
 
@@ -416,11 +418,11 @@ With MFA on, a stolen `.ovpn` file is not enough to connect. Every client needs 
 ./openvpn-install.sh server mfa enable
 ```
 
-For each client the script writes `<name>-mfa.txt` next to the `.ovpn` file (and `<name>-mfa.png`, a QR code, when `qrencode` is installed). Scan the QR code or type in the secret, then delete the file.
+The authenticator secret (with a QR code) is shown on screen once when the client is created, if you run the script in a terminal. It is never written to the log. For each client the script also writes `<name>-mfa.txt` next to the `.ovpn` file (and `<name>-mfa.png`, a QR code, when `qrencode` is installed). Scan the QR code or type in the secret, then delete the file.
 
 When connecting, the OpenVPN client shows three fields:
 
-- **Username**: the client name (it must match the certificate). This is *not* the password.
+- **Username**: the client name (it must match the certificate). This is not the password.
 - **Password**: your MFA password
 - **Authenticator code**: the current 6-digit code from your authenticator app
 

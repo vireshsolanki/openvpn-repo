@@ -175,7 +175,9 @@ show_help() {
 	cat <<-EOF
 		OpenVPN installer and manager
 
-		Usage: $SCRIPT_NAME <command> [options]
+		Usage: $SCRIPT_NAME [command] [options]
+
+		Run without a command (in a terminal) for the guided menu.
 
 		Commands:
 			install       Install and configure OpenVPN server
@@ -224,9 +226,9 @@ show_install_help() {
 			--full-tunnel         Route all client traffic through the VPN (default)
 			--split-tunnel        Route only the networks given via --route/--routes
 			--route <cidr>        Add a network to route through the VPN (repeatable,
-			                      implies --split-tunnel), e.g. 192.168.1.0/24
+				implies --split-tunnel), e.g. 192.168.1.0/24
 			--routes <list>       Comma-separated networks to route through the VPN
-			                      (implies --split-tunnel), e.g. 10.0.0.0/8,fd00::/64
+				(implies --split-tunnel), e.g. 10.0.0.0/8,fd00::/64
 
 		DNS Options:
 			--dns <provider>      DNS provider (default: cloudflare)
@@ -257,8 +259,8 @@ show_install_help() {
 
 		MFA Options:
 			--mfa                 Require a per-client password + authenticator (TOTP)
-			                      code on top of the client certificate
-			                      (not supported on Amazon Linux 2023)
+				code on top of the client certificate
+				(not supported on Amazon Linux 2023)
 			--mfa-password <pw>   Password for the initial client (default: generated)
 
 		Other Options:
@@ -323,7 +325,7 @@ show_client_add_help() {
 			--cert-days <n>     Certificate validity in days (default: 3650)
 			--output <path>     Output path for .ovpn file (default: ~/<name>.ovpn)
 			--mfa-password <pw> MFA login password (only when MFA is enabled;
-			                    prompts if omitted, or generates one when not interactive)
+				prompts if omitted, or generates one when not interactive)
 
 		Examples:
 			$SCRIPT_NAME client add alice
@@ -341,7 +343,7 @@ show_client_reset_mfa_help() {
 		Options:
 			--totp              Issue a new authenticator secret only
 			--password [pw]     Set a new login password only (prompts, or generates one,
-			                    if no value given)
+				if no value given)
 			(no option)         Reset both
 
 		The new secret / password is written to <name>-mfa.txt next to the .ovpn file.
@@ -420,9 +422,9 @@ show_server_mfa_help() {
 		Usage: $SCRIPT_NAME server mfa <enable|disable> [options]
 
 		enable   Require password + authenticator (TOTP) code in addition to the
-		         client certificate. Every existing client is enrolled and gets a
-		         regenerated .ovpn plus a <name>-mfa.txt with its secret/password.
-		         Clients must import the new .ovpn before they can connect again.
+			client certificate. Every existing client is enrolled and gets a
+			regenerated .ovpn plus a <name>-mfa.txt with its secret/password.
+			Clients must import the new .ovpn before they can connect again.
 		disable  Go back to certificate-only authentication.
 
 		Options:
@@ -1851,6 +1853,7 @@ cmd_interactive() {
 		manageMenu
 	else
 		installQuestions
+		prepare_network_config
 		installOpenVPN
 	fi
 }
@@ -1921,8 +1924,14 @@ parse_args() {
 	# Dispatch to command handler
 	case "$cmd" in
 	"")
-		show_help
-		exit 0
+		# No command: open the menu when run from a terminal, otherwise show help
+		if [[ -t 0 && -t 1 ]]; then
+			initialCheck
+			cmd_interactive
+		else
+			show_help
+			exit 0
+		fi
 		;;
 	install)
 		[[ $wants_help == false ]] && initialCheck
@@ -3866,9 +3875,37 @@ function setClientConfigPermissions() {
 	fi
 }
 
+# Folder holding one client's files: <home>/openvpn-clients/<name>/
+function getClientDir() {
+	echo "$(getHomeDir "$1")/openvpn-clients/$1"
+}
+
+# Create a client's folder, private to its owner
+function ensureClientDir() {
+	local client="$1" dir owner
+	dir=$(getClientDir "$client")
+	run_cmd_fatal "Creating client folder" mkdir -p "$dir"
+	chmod 700 "${dir%/*}" "$dir"
+	owner=$(getClientOwner "$client")
+	if [[ -n $owner ]]; then
+		chown "$owner:$(id -gn "$owner")" "${dir%/*}" "$dir"
+	fi
+}
+
+# Delete the files this script created in a client's folder(s)
+function removeClientDirs() {
+	local client="$1" dir
+	for dir in /home/*/openvpn-clients/"$client" /root/openvpn-clients/"$client"; do
+		[[ -d $dir ]] || continue
+		rm -f "$dir/$client.ovpn" "$dir/$client-mfa.txt" "$dir/$client-mfa.png"
+		# Only succeeds when empty, so files you added yourself are kept
+		rmdir "$dir" 2>/dev/null || log_warn "$dir is not empty, keeping it."
+	done
+}
+
 # Helper function to write client config file with proper path and permissions
 # Usage: writeClientConfig <client_name>
-# Uses CLIENT_FILEPATH env var if set, otherwise defaults to home directory
+# Uses CLIENT_FILEPATH env var if set, otherwise <home>/openvpn-clients/<name>/<name>.ovpn
 # Side effects: sets GENERATED_CONFIG_PATH global variable with the final path
 function writeClientConfig() {
 	local client="$1"
@@ -3884,9 +3921,8 @@ function writeClientConfig() {
 			run_cmd_fatal "Creating directory $parentDir" mkdir -p "$parentDir"
 		fi
 	else
-		local homeDir
-		homeDir=$(getHomeDir "$client")
-		clientFilePath="$homeDir/$client.ovpn"
+		ensureClientDir "$client"
+		clientFilePath="$(getClientDir "$client")/$client.ovpn"
 	fi
 
 	# Generate the .ovpn config file
@@ -4357,11 +4393,32 @@ function writeMfaEnrollmentFile() {
 			qrencode -o "$png" -s 6 "$uri" 2>/dev/null
 		)
 		[[ -f $png ]] && setClientConfigPermissions "$png" "$owner"
-		# Show it on screen only for a real terminal (never into logs/pipes)
-		if [[ -t 1 ]] && [[ $OUTPUT_FORMAT != "json" ]]; then
-			qrencode -t ANSIUTF8 "$uri" 2>/dev/null
+	fi
+
+	showMfaSecretOnce "$client"
+}
+
+# Show the new secret / generated password on screen, once. Only for a real
+# terminal, and printed directly (not via log_*) so it never reaches the log file.
+function showMfaSecretOnce() {
+	local client="$1"
+	[[ -t 1 ]] && [[ $OUTPUT_FORMAT != "json" ]] || return 0
+	[[ -n $MFA_ENROLL_SECRET || $MFA_ENROLL_GENERATED == "y" ]] || return 0
+
+	printf '\n==== MFA details for %s - shown only once, save them now ====\n' "$client"
+	printf '  Username:             %s\n' "$client"
+	if [[ $MFA_ENROLL_GENERATED == "y" ]]; then
+		printf '  MFA password:         %s\n' "$MFA_ENROLL_PASSWORD"
+	fi
+	if [[ -n $MFA_ENROLL_SECRET ]]; then
+		printf '  Authenticator secret: %s\n' "$MFA_ENROLL_SECRET"
+		printf '  (Add to your app: time-based, 6 digits, 30 seconds)\n'
+		if command -v qrencode &>/dev/null; then
+			printf '\n  Or scan this QR code:\n'
+			qrencode -t ANSIUTF8 "otpauth://totp/OpenVPN:${client}?secret=${MFA_ENROLL_SECRET}&issuer=OpenVPN" 2>/dev/null
 		fi
 	fi
+	printf '=============================================================\n\n'
 }
 
 # Delete a client's server-side MFA data and enrollment files
@@ -4370,6 +4427,7 @@ function removeClientMfa() {
 	rm -f "$MFA_DIR/$client.totp" "$MFA_DIR/$client.pass"
 	find /home/ -maxdepth 2 \( -name "$client-mfa.txt" -o -name "$client-mfa.png" \) -delete 2>/dev/null
 	rm -f "/root/$client-mfa.txt" "/root/$client-mfa.png"
+	rm -f /home/*/openvpn-clients/"$client"/"$client"-mfa.{txt,png} /root/openvpn-clients/"$client"/"$client"-mfa.{txt,png}
 }
 
 # True if the client is an active (non-revoked) client
@@ -4394,7 +4452,8 @@ function resetClientMfa() {
 	if [[ -n $CLIENT_FILEPATH ]]; then
 		ovpn_path="$CLIENT_FILEPATH"
 	else
-		ovpn_path="$(getHomeDir "$client")/$client.ovpn"
+		ensureClientDir "$client"
+		ovpn_path="$(getClientDir "$client")/$client.ovpn"
 	fi
 	writeMfaEnrollmentFile "$client" "$ovpn_path"
 	clearMfaEnrollment
@@ -5112,6 +5171,7 @@ function revokeClient() {
 
 	run_cmd "Removing client config from /home" find /home/ -maxdepth 2 -name "$CLIENT.ovpn" -delete
 	run_cmd "Removing client config from /root" rm -f "/root/$CLIENT.ovpn"
+	removeClientDirs "$CLIENT"
 	run_cmd "Removing IP assignment" sed -i "/^$CLIENT,.*/d" /etc/openvpn/server/ipp.txt
 
 	# MFA: drop the client's password hash, authenticator secret and enrollment files
@@ -5512,6 +5572,8 @@ function removeOpenVPN() {
 		# Cleanup
 		run_cmd "Removing client configs from /home" find /home/ -maxdepth 2 -name "*.ovpn" -delete
 		run_cmd "Removing client configs from /root" find /root/ -maxdepth 1 -name "*.ovpn" -delete
+		run_cmd "Removing files in client folders" find /home/ /root/ -path "*/openvpn-clients/*" -type f \( -name "*.ovpn" -o -name "*-mfa.txt" -o -name "*-mfa.png" \) -delete
+		run_cmd "Removing empty client folders" find /home/ /root/ -depth -type d \( -name openvpn-clients -o -path "*/openvpn-clients/*" \) -empty -delete
 		# MFA enrollment files hold secrets: remove exactly the ones we created
 		# (must run before /etc/openvpn is deleted, as the client list lives there)
 		if isMfaEnabled; then
@@ -5559,8 +5621,8 @@ function manageMenu() {
 	log_menu "   4) Renew certificate"
 	log_menu "   5) Remove OpenVPN"
 	log_menu "   6) List connected clients"
-	log_menu "   7) Exit"
-	log_menu "   8) MFA (enable / disable / reset a client)"
+	log_menu "   7) MFA (enable / disable / reset a user)"
+	log_menu "   8) Exit"
 	until [[ ${MENU_OPTION:-$menu_option} =~ ^[1-8]$ ]]; do
 		read -rp "Select an option [1-8]: " menu_option
 	done
@@ -5587,10 +5649,10 @@ function manageMenu() {
 		listConnectedClients
 		;;
 	7)
-		exit 0
+		mfaMenu
 		;;
 	8)
-		mfaMenu
+		exit 0
 		;;
 	esac
 }

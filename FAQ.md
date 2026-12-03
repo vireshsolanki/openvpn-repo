@@ -123,7 +123,7 @@ down /usr/share/openvpn/contrib/pull-resolv-conf/client.down
 
 Sysctl options are at `/etc/sysctl.d/99-openvpn.conf`
 
-`add-openvpn-rules.sh` only inserts a rule when an identical one is not already present, so it is safe to re-run and safe to run next to another firewall manager (`netfilter-persistent`, a hand-rolled `iptables-restore` unit, ...). If you do run a second persistence layer, make sure it is not *also* deleting these rules on stop/reload.
+`add-openvpn-rules.sh` only inserts a rule when an identical one is not already present, so it is safe to re-run and safe to run next to another firewall manager (`netfilter-persistent`, a hand-rolled `iptables-restore` unit, ...). If you do run a second persistence layer, make sure it is not _also_ deleting these rules on stop/reload.
 
 ---
 

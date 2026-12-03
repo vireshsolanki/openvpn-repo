@@ -183,6 +183,10 @@ mfa_auth_args() {
 	local client="$1" tweak="${2:-}" code pw
 	MFA_AUTH_ARGS=()
 	[ "${MFA:-n}" = "y" ] || return 0
+	# The code is sent inside the auth file (SCRV1), like a GUI client does. With
+	# "static-challenge" left in the profile the CLI client would also try to
+	# prompt for it, and exits because the test has no terminal.
+	sed -i '/^static-challenge /d' /shared/*.ovpn
 	# shellcheck source=/dev/null
 	source "/shared/mfa-$client.env"
 	code=$(oathtool --totp -b "$MFA_SECRET")

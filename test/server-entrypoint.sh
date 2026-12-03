@@ -91,7 +91,7 @@ AUTH_MODE="${AUTH_MODE:-pki}"
 # MFA: y/n. The test password is fixed so the client container can log in;
 # the TOTP secret is read from the server and published via /shared.
 MFA="${MFA:-n}"
-MFA_TEST_PASSWORD="Test-MFA-Passw0rd"
+MFA_TEST_PASSWORD="Test-MFA-Passw0rd" # gitleaks:allow (dummy password for the test container)
 MFA_ADD_ARGS=()
 if [ "$MFA" = "y" ]; then
 	MFA_ADD_ARGS=(--mfa-password "$MFA_TEST_PASSWORD")
@@ -186,7 +186,7 @@ MISSING_FILES=0
 REQUIRED_FILES=(
 	/etc/openvpn/server/server.conf
 	"/etc/openvpn/server/$TLS_KEY_FILE"
-	/root/testclient.ovpn
+	/root/openvpn-clients/testclient/testclient.ovpn
 )
 if [ "$AUTH_MODE" = "pki" ]; then
 	# PKI mode requires CA and CRL files
@@ -257,18 +257,19 @@ if [ "$MFA" = "y" ]; then
 	mfa_check "auth-gen-token set" grep -qx "auth-gen-token" /etc/openvpn/server/server.conf
 	mfa_check "client-connect CN check set" grep -q "^client-connect $SCRIPTS/mfa-verify-cn.sh" /etc/openvpn/server/server.conf
 	mfa_check "client template has auth-user-pass" grep -qx "auth-user-pass" /etc/openvpn/server/client-template.txt
-	mfa_check "client .ovpn has auth-user-pass" grep -qx "auth-user-pass" /root/testclient.ovpn
+	mfa_check "client .ovpn has auth-user-pass" grep -qx "auth-user-pass" /root/openvpn-clients/testclient/testclient.ovpn
 	mfa_check "client template has the separate authenticator-code field" grep -q '^static-challenge "Authenticator code' /etc/openvpn/server/client-template.txt
-	mfa_check "client .ovpn has the separate authenticator-code field" grep -q '^static-challenge "Authenticator code' /root/testclient.ovpn
+	mfa_check "client .ovpn has the separate authenticator-code field" grep -q '^static-challenge "Authenticator code' /root/openvpn-clients/testclient/testclient.ovpn
 	mfa_check "TOTP secret exists" test -s /etc/openvpn/server/mfa/testclient.totp
 	mfa_check "password hash exists" test -s /etc/openvpn/server/mfa/testclient.pass
+	# shellcheck disable=SC2016 # literal $6$ prefix of a SHA-512 crypt hash
 	mfa_check "password stored hashed (SHA-512 crypt)" grep -q '^\$6\$' /etc/openvpn/server/mfa/testclient.pass
 	mfa_check_not "password not stored in clear" grep -rqF "$MFA_TEST_PASSWORD" /etc/openvpn/server/mfa
 	mfa_check "secrets dir is mode 700" test "$(stat -c %a /etc/openvpn/server/mfa)" = "700"
 	mfa_check "TOTP file is mode 600" test "$(stat -c %a /etc/openvpn/server/mfa/testclient.totp)" = "600"
-	mfa_check "enrollment file written" test -f /root/testclient-mfa.txt
-	mfa_check "enrollment file is mode 600" test "$(stat -c %a /root/testclient-mfa.txt)" = "600"
-	mfa_check_not "chosen password not in enrollment file" grep -qF "$MFA_TEST_PASSWORD" /root/testclient-mfa.txt
+	mfa_check "enrollment file written" test -f /root/openvpn-clients/testclient/testclient-mfa.txt
+	mfa_check "enrollment file is mode 600" test "$(stat -c %a /root/openvpn-clients/testclient/testclient-mfa.txt)" = "600"
+	mfa_check_not "chosen password not in enrollment file" grep -qF "$MFA_TEST_PASSWORD" /root/openvpn-clients/testclient/testclient-mfa.txt
 
 	# The chosen password must not leak into the install output or log files
 	mfa_check_not "password not in install output" grep -qF "$MFA_TEST_PASSWORD" "$INSTALL_OUTPUT"
@@ -362,7 +363,7 @@ fi
 
 # Copy client config to shared volume for initial connectivity tests
 publish_mfa testclient
-cp /root/testclient.ovpn /shared/client.ovpn
+cp /root/openvpn-clients/testclient/testclient.ovpn /shared/client.ovpn
 sed -i 's/^remote .*/remote openvpn-server 1194/' /shared/client.ovpn
 echo "Client config copied to /shared/client.ovpn"
 
@@ -571,7 +572,7 @@ else
 fi
 
 # Verify new .ovpn file was generated
-if [ -f /root/testclient.ovpn ]; then
+if [ -f /root/openvpn-clients/testclient/testclient.ovpn ]; then
 	echo "PASS: New .ovpn file generated"
 else
 	echo "FAIL: .ovpn file not found after renewal"
@@ -692,7 +693,7 @@ done
 # Allow routing to stabilize after renewal restart
 sleep 3
 
-cp /root/testclient.ovpn /shared/client.ovpn
+cp /root/openvpn-clients/testclient/testclient.ovpn /shared/client.ovpn
 sed -i 's/^remote .*/remote openvpn-server 1194/' /shared/client.ovpn
 touch /shared/renewal-config-ready
 echo "Updated client config with renewed certificates"
@@ -923,7 +924,7 @@ echo "Creating client '$REVOKE_CLIENT' for revocation testing..."
 REVOKE_CREATE_OUTPUT="/tmp/revoke-create-output.log"
 (bash /opt/openvpn-install.sh client add "$REVOKE_CLIENT" --cert-days 3650 "${MFA_ADD_ARGS[@]}") 2>&1 | tee "$REVOKE_CREATE_OUTPUT" || true
 
-if [ -f "/root/$REVOKE_CLIENT.ovpn" ]; then
+if [ -f "/root/openvpn-clients/$REVOKE_CLIENT/$REVOKE_CLIENT.ovpn" ]; then
 	echo "PASS: Client '$REVOKE_CLIENT' created successfully"
 else
 	echo "FAIL: Failed to create client '$REVOKE_CLIENT'"
@@ -932,7 +933,7 @@ else
 fi
 
 # Copy config for revocation test client
-cp "/root/$REVOKE_CLIENT.ovpn" "/shared/$REVOKE_CLIENT.ovpn"
+cp "/root/openvpn-clients/$REVOKE_CLIENT/$REVOKE_CLIENT.ovpn" "/shared/$REVOKE_CLIENT.ovpn"
 sed -i 's/^remote .*/remote openvpn-server 1194/' "/shared/$REVOKE_CLIENT.ovpn"
 publish_mfa "$REVOKE_CLIENT"
 echo "Copied $REVOKE_CLIENT config to /shared/"
@@ -1152,7 +1153,7 @@ echo "Creating new client with same name '$REVOKE_CLIENT'..."
 RECREATE_OUTPUT="/tmp/recreate-output.log"
 (bash /opt/openvpn-install.sh client add "$REVOKE_CLIENT" --cert-days 3650 "${MFA_ADD_ARGS[@]}") 2>&1 | tee "$RECREATE_OUTPUT" || true
 
-if [ -f "/root/$REVOKE_CLIENT.ovpn" ]; then
+if [ -f "/root/openvpn-clients/$REVOKE_CLIENT/$REVOKE_CLIENT.ovpn" ]; then
 	echo "PASS: New client '$REVOKE_CLIENT' created successfully (reusing revoked name)"
 else
 	echo "FAIL: Failed to create client with revoked name"
@@ -1194,7 +1195,7 @@ else
 fi
 
 # Copy the new config
-cp "/root/$REVOKE_CLIENT.ovpn" "/shared/$REVOKE_CLIENT-new.ovpn"
+cp "/root/openvpn-clients/$REVOKE_CLIENT/$REVOKE_CLIENT.ovpn" "/shared/$REVOKE_CLIENT-new.ovpn"
 sed -i 's/^remote .*/remote openvpn-server 1194/' "/shared/$REVOKE_CLIENT-new.ovpn"
 publish_mfa "$REVOKE_CLIENT"
 echo "Copied new $REVOKE_CLIENT config to /shared/"
@@ -1222,7 +1223,7 @@ PASSPHRASE_OUTPUT="/tmp/passphrase-output.log"
 (bash /opt/openvpn-install.sh client add "$PASSPHRASE_CLIENT" --password "$TEST_PASSPHRASE" --cert-days 3650 "${MFA_ADD_ARGS[@]}") 2>&1 | tee "$PASSPHRASE_OUTPUT" || true
 
 # Verify client was created
-if [ -f "/root/$PASSPHRASE_CLIENT.ovpn" ]; then
+if [ -f "/root/openvpn-clients/$PASSPHRASE_CLIENT/$PASSPHRASE_CLIENT.ovpn" ]; then
 	echo "PASS: Client '$PASSPHRASE_CLIENT' with passphrase created successfully"
 else
 	echo "FAIL: Failed to create client '$PASSPHRASE_CLIENT' with passphrase"
@@ -1261,7 +1262,7 @@ else
 fi
 
 # Copy config for passphrase client connectivity test
-cp "/root/$PASSPHRASE_CLIENT.ovpn" "/shared/$PASSPHRASE_CLIENT.ovpn"
+cp "/root/openvpn-clients/$PASSPHRASE_CLIENT/$PASSPHRASE_CLIENT.ovpn" "/shared/$PASSPHRASE_CLIENT.ovpn"
 sed -i 's/^remote .*/remote openvpn-server 1194/' "/shared/$PASSPHRASE_CLIENT.ovpn"
 publish_mfa "$PASSPHRASE_CLIENT"
 # Write passphrase to a file for client to use with --askpass
