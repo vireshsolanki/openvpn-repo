@@ -237,6 +237,8 @@ show_install_help() {
 				none (push no DNS - clients keep their own resolver; useful for split tunnel)
 			--dns-primary <ip>    Custom primary DNS (requires --dns custom)
 			--dns-secondary <ip>  Custom secondary DNS (optional)
+			--private-domain <d>  Optional, repeatable, needs --dns unbound: let this
+				domain resolve to private IPs (e.g. example.com)
 
 		Security Options:
 			--cipher <cipher>     Data channel cipher (default: AES-128-GCM)
@@ -271,6 +273,8 @@ show_install_help() {
 			--client-password [p] Password-protect client (prompts if no value given)
 			--client-cert-days <n>  Client cert validity in days (default: 3650)
 			--no-client           Skip initial client creation
+			--linux-dns           Also write <name>-linux.ovpn, which applies the VPN's
+				DNS on Linux command-line clients
 
 		Examples:
 			$SCRIPT_NAME install
@@ -323,9 +327,11 @@ show_client_add_help() {
 		Options:
 			--password [pass]   Password-protect client (prompts if no value given)
 			--cert-days <n>     Certificate validity in days (default: 3650)
-			--output <path>     Output path for .ovpn file (default: ~/<name>.ovpn)
+			--output <path>     Output path for .ovpn file (default: ~/openvpn-clients/<name>/<name>.ovpn)
 			--mfa-password <pw> MFA login password (only when MFA is enabled;
 				prompts if omitted, or generates one when not interactive)
+			--linux-dns         Also write <name>-linux.ovpn, which applies the VPN's
+				DNS on Linux command-line clients
 
 		Examples:
 			$SCRIPT_NAME client add alice
@@ -410,6 +416,7 @@ show_server_help() {
 			status   List currently connected clients
 			renew    Renew server certificate
 			mfa      Enable or disable MFA (password + authenticator code)
+			dns      Domains allowed to resolve to private IPs (Unbound DNS only)
 
 		Run '$SCRIPT_NAME server <subcommand> --help' for more info.
 	EOF
@@ -433,6 +440,22 @@ show_server_mfa_help() {
 		Examples:
 			$SCRIPT_NAME server mfa enable
 			$SCRIPT_NAME server mfa disable --force
+	EOF
+}
+
+show_server_dns_help() {
+	cat <<-EOF
+		Domains allowed to resolve to private IPs
+
+		Only needed with the Unbound DNS option, which otherwise drops private IPs
+		returned for public domains (DNS rebinding protection).
+
+		Usage: $SCRIPT_NAME server dns <list|add|remove> [domain]
+
+		Examples:
+			$SCRIPT_NAME server dns add example.com
+			$SCRIPT_NAME server dns list
+			$SCRIPT_NAME server dns remove example.com
 	EOF
 }
 
@@ -599,6 +622,10 @@ set_installation_defaults() {
 
 	# MFA: per-client password + TOTP on top of the certificate (y/n)
 	MFA="${MFA:-n}"
+
+	# Optional extras
+	PRIVATE_DOMAINS="${PRIVATE_DOMAINS:-}" # domains Unbound may resolve to private IPs
+	LINUX_DNS="${LINUX_DNS:-n}"            # also write a Linux profile that applies VPN DNS
 
 	# Derive CC_CIPHER from CERT_TYPE if not set
 	if [[ -z $CC_CIPHER ]]; then
@@ -771,6 +798,12 @@ validate_client_name() {
 	fi
 }
 
+# A DNS domain name such as example.com (non-fatal, returns true/false)
+is_valid_domain() {
+	local re='^([a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?\.)+[a-zA-Z]{2,63}$'
+	[[ ${#1} -le 253 ]] && [[ $1 =~ $re ]]
+}
+
 # MFA login password: 8-128 printable ASCII characters (spaces allowed)
 # Non-fatal (returns true/false)
 is_valid_mfa_password() {
@@ -818,6 +851,15 @@ validate_configuration() {
 	pki | fingerprint) ;;
 	*) log_fatal "Invalid auth mode: $AUTH_MODE. Must be 'pki' or 'fingerprint'." ;;
 	esac
+
+	# Validate private domains (only meaningful with Unbound)
+	if [[ -n ${PRIVATE_DOMAINS:-} ]]; then
+		[[ $DNS == "unbound" ]] || log_fatal "--private-domain requires --dns unbound (other DNS options do not filter private IPs)."
+		local domain
+		for domain in ${PRIVATE_DOMAINS//,/ }; do
+			is_valid_domain "$domain" || log_fatal "Invalid domain: $domain"
+		done
+	fi
 
 	# Validate MFA
 	case "$MFA" in
@@ -1201,6 +1243,16 @@ cmd_install() {
 			DNS2="$2"
 			shift 2
 			;;
+		--private-domain)
+			[[ -z "${2:-}" ]] && log_fatal "--private-domain requires an argument"
+			is_valid_domain "$2" || log_fatal "Invalid domain: $2"
+			PRIVATE_DOMAINS="${PRIVATE_DOMAINS:+$PRIVATE_DOMAINS,}$2"
+			shift 2
+			;;
+		--linux-dns)
+			LINUX_DNS=y
+			shift
+			;;
 		--multi-client)
 			MULTI_CLIENT=y
 			shift
@@ -1379,6 +1431,7 @@ cmd_install() {
 
 		# Validate configuration values (catches invalid env vars)
 		validate_configuration
+		warnDnsRouting
 
 		# Detect IPs and set up network config (interactive mode does this in installQuestions)
 		detect_server_ips
@@ -1485,6 +1538,10 @@ cmd_client_add() {
 			MFA_PASSWORD="$2"
 			shift 2
 			;;
+		--linux-dns)
+			LINUX_DNS=y
+			shift
+			;;
 		-h | --help)
 			show_client_add_help
 			exit 0
@@ -1520,6 +1577,9 @@ cmd_client_add() {
 	else
 		PASS=1
 	fi
+
+	# Command-line mode never prompts for the optional Linux profile
+	LINUX_DNS="${LINUX_DNS:-n}"
 
 	newClient
 	exit 0
@@ -1713,6 +1773,9 @@ cmd_server() {
 	mfa)
 		cmd_server_mfa "$@"
 		;;
+	dns)
+		cmd_server_dns "$@"
+		;;
 	*)
 		log_fatal "Unknown server subcommand: $subcmd. See '$SCRIPT_NAME server --help' for usage."
 		;;
@@ -1829,6 +1892,33 @@ cmd_server_mfa() {
 		enableMfa
 	else
 		disableMfa
+	fi
+	exit 0
+}
+
+# Handle server dns command
+cmd_server_dns() {
+	local action="${1:-}"
+	shift || true
+
+	case "$action" in
+	"" | -h | --help)
+		show_server_dns_help
+		exit 0
+		;;
+	list | add | remove) ;;
+	*) log_fatal "Unknown action: $action. Use 'list', 'add' or 'remove'." ;;
+	esac
+
+	requireOpenVPN
+	requireUnboundDns || log_fatal "This server does not use the Unbound DNS option, so no private-IP filtering applies and there is nothing to allow."
+
+	if [[ $action == "list" ]]; then
+		showPrivateDomains
+	else
+		[[ -n "${1:-}" ]] || log_fatal "Domain required. See '$SCRIPT_NAME server dns --help'."
+		is_valid_domain "$1" || log_fatal "Invalid domain: $1"
+		changePrivateDomain "$action" "$1"
 	fi
 	exit 0
 }
@@ -2236,6 +2326,124 @@ function installOpenVPNRepo() {
 	fi
 }
 
+# True if IPv4 address $1 is inside CIDR $2
+function ipv4InCidr() {
+	local ip="$1" net="${2%/*}" len="${2#*/}" a b c d ip_int net_int mask
+	IFS=. read -r a b c d <<<"$ip"
+	ip_int=$(((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d))
+	IFS=. read -r a b c d <<<"$net"
+	net_int=$(((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d))
+	mask=$(((0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF))
+	(((ip_int & mask) == (net_int & mask)))
+}
+
+function isPrivateIPv4() {
+	ipv4InCidr "$1" 10.0.0.0/8 || ipv4InCidr "$1" 172.16.0.0/12 || ipv4InCidr "$1" 192.168.0.0/16
+}
+
+# Warn about split tunnel + DNS combinations where names that should resolve to
+# private IPs will not. Advisory only.
+function warnDnsRouting() {
+	[[ ${TUNNEL_MODE:-full} == "split" ]] || return 0
+
+	local resolvers="" resolver route covered resolv_conf=/etc/resolv.conf
+	case "${DNS:-}" in
+	none)
+		log_warn "Split tunnel with no pushed DNS: clients keep their own resolver."
+		log_warn "Many routers drop public domains that point to private IPs. Use --dns system if you need them."
+		return 0
+		;;
+	unbound) return 0 ;; # the resolver is inside the VPN subnet
+	system)
+		grep -q "127.0.0.53" /etc/resolv.conf && resolv_conf=/run/systemd/resolve/resolv.conf
+		resolvers=$(sed -ne 's/^nameserver[[:space:]]\+\([0-9.]\+\)$/\1/p' "$resolv_conf")
+		;;
+	custom) resolvers="${DNS1:-} ${DNS2:-}" ;;
+	*)
+		log_warn "Split tunnel with a public DNS service: names that exist only inside your network will not resolve."
+		log_warn "Use --dns system (your network's resolver) if you need them."
+		return 0
+		;;
+	esac
+
+	for resolver in $resolvers; do
+		[[ $resolver =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+		isPrivateIPv4 "$resolver" || continue
+		covered=false
+		for route in ${VPN_ROUTES//,/ }; do
+			[[ $route == *.*/* ]] && ipv4InCidr "$resolver" "$route" && covered=true
+		done
+		if [[ $covered == false ]]; then
+			log_warn "DNS server $resolver is private but not in your VPN routes: clients cannot reach it."
+			log_warn "Add the route: --route $resolver/32"
+		fi
+	done
+}
+
+# --- Domains Unbound may resolve to private IPs --------------------------------
+readonly UNBOUND_VPN_CONF="/etc/unbound/unbound.conf.d/openvpn.conf"
+readonly PRIVATE_DOMAINS_CONF="/etc/unbound/unbound.conf.d/openvpn-private-domains.conf"
+
+function requireUnboundDns() {
+	[[ -f $UNBOUND_VPN_CONF ]]
+}
+
+function listPrivateDomains() {
+	[[ -f $PRIVATE_DOMAINS_CONF ]] || return 0
+	sed -n 's/^[[:space:]]*private-domain: "\(.*\)"$/\1/p' "$PRIVATE_DOMAINS_CONF"
+}
+
+function showPrivateDomains() {
+	local domains domain
+	domains=$(listPrivateDomains)
+	if [[ -z $domains ]]; then
+		log_info "No domains are allowed to resolve to private IPs yet."
+		return 0
+	fi
+	log_info "Domains allowed to resolve to private IPs (subdomains included):"
+	for domain in $domains; do
+		log_menu "   $domain"
+	done
+}
+
+# Usage: writePrivateDomains [domain...]  (no domains removes the file)
+function writePrivateDomains() {
+	local domain
+	if [[ $# -eq 0 ]]; then
+		rm -f "$PRIVATE_DOMAINS_CONF"
+		return 0
+	fi
+	{
+		echo '# Managed by openvpn-install: domains allowed to resolve to private IPs'
+		echo 'server:'
+		for domain in "$@"; do
+			echo "    private-domain: \"$domain\""
+		done
+	} >"$PRIVATE_DOMAINS_CONF"
+}
+
+# Usage: changePrivateDomain add|remove <domain>
+function changePrivateDomain() {
+	local action="$1" domain="${2,,}"
+	local -a domains
+
+	mapfile -t domains < <(listPrivateDomains | grep -vixF "$domain")
+	if [[ $action == "add" ]]; then
+		domains+=("$domain")
+	elif ! listPrivateDomains | grep -qixF "$domain"; then
+		log_warn "$domain is not in the list."
+		return 0
+	fi
+	writePrivateDomains "${domains[@]}"
+
+	run_cmd_fatal "Restarting Unbound" systemctl restart unbound
+	if [[ $action == "add" ]]; then
+		log_success "$domain (and its subdomains) may now resolve to private IPs."
+	else
+		log_success "$domain removed."
+	fi
+}
+
 function installUnbound() {
 	log_info "Installing Unbound DNS resolver..."
 
@@ -2320,6 +2528,13 @@ function installUnbound() {
 			echo '    control-enable: no'
 		fi
 	} >/etc/unbound/unbound.conf.d/openvpn.conf
+
+	# Optional: domains that may resolve to private IPs
+	if [[ -n ${PRIVATE_DOMAINS:-} ]]; then
+		local -a private_domains
+		read -ra private_domains <<<"${PRIVATE_DOMAINS//,/ }"
+		writePrivateDomains "${private_domains[@],,}"
+	fi
 
 	run_cmd "Enabling Unbound service" systemctl enable unbound
 	run_cmd "Starting Unbound service" systemctl restart unbound
@@ -2705,6 +2920,28 @@ function installQuestions() {
 			dns_valid=true
 		fi
 	done
+	if [[ $DNS == "unbound" ]] && [[ -z ${PRIVATE_DOMAINS:-} ]]; then
+		log_menu ""
+		log_prompt "Optional: domains that are allowed to resolve to private IPs (e.g. example.com)."
+		log_prompt "Unbound drops private IPs for other public domains. Comma separated, or Enter to skip."
+		local domains_input domain domains_ok=false
+		local -a domains_arr
+		until [[ $domains_ok == true ]]; do
+			read -rp "Private domains (optional): " -e domains_input
+			domains_ok=true
+			for domain in ${domains_input//,/ }; do
+				if ! is_valid_domain "$domain"; then
+					log_warn "Not a valid domain: $domain"
+					domains_ok=false
+				fi
+			done
+		done
+		read -ra domains_arr <<<"${domains_input//,/ }"
+		PRIVATE_DOMAINS=$(
+			IFS=,
+			echo "${domains_arr[*]}"
+		)
+	fi
 	log_menu ""
 	log_prompt "Do you want to allow a single .ovpn profile to be used on multiple devices simultaneously?"
 	log_prompt "Note: Enabling this disables persistent IP addresses for clients."
@@ -2971,6 +3208,7 @@ function installQuestions() {
 		select_with_labels "Control channel security" tls_sig_labels TLS_SIG_MODES "crypt-v2" TLS_SIG
 	fi
 	log_menu ""
+	warnDnsRouting
 	log_prompt "Okay, that was all I needed. We are ready to setup your OpenVPN server now."
 	log_prompt "You will be able to generate a client at the end of the installation."
 	APPROVE_INSTALL=${APPROVE_INSTALL:-n}
@@ -3897,10 +4135,39 @@ function removeClientDirs() {
 	local client="$1" dir
 	for dir in /home/*/openvpn-clients/"$client" /root/openvpn-clients/"$client"; do
 		[[ -d $dir ]] || continue
-		rm -f "$dir/$client.ovpn" "$dir/$client-mfa.txt" "$dir/$client-mfa.png"
+		rm -f "$dir/$client.ovpn" "$dir/$client-linux.ovpn" "$dir/$client-mfa.txt" "$dir/$client-mfa.png"
 		# Only succeeds when empty, so files you added yourself are kept
 		rmdir "$dir" 2>/dev/null || log_warn "$dir is not empty, keeping it."
 	done
+}
+
+# Optional second profile for Linux command-line clients: plain "openvpn" ignores
+# pushed DNS there, so run the systemd-resolved helper. Kept separate because the
+# up/down lines break Windows and macOS clients.
+# Usage: writeLinuxProfile <client> <ovpn_path>
+function writeLinuxProfile() {
+	local client="$1" ovpn_path="$2"
+	local linux_path="${ovpn_path%.ovpn}-linux.ovpn"
+
+	# Create when asked for, and refresh an existing one (renewal, MFA changes)
+	[[ ${LINUX_DNS:-n} == "y" ]] || [[ -f $linux_path ]] || return 0
+
+	run_cmd "Creating Linux client config" cp "$ovpn_path" "$linux_path"
+	cat >>"$linux_path" <<-'EOF'
+		# Linux only: apply the VPN's DNS server
+		# Needs on the client: sudo apt install openvpn-systemd-resolved
+		script-security 2
+		up /etc/openvpn/update-systemd-resolved
+		up-restart
+		down /etc/openvpn/update-systemd-resolved
+		down-pre
+		dhcp-option DOMAIN-ROUTE .
+	EOF
+	setClientConfigPermissions "$linux_path" "$(getClientOwner "$client")"
+	log_info "Linux profile written to $linux_path (client needs the openvpn-systemd-resolved package)."
+	if ! grep -q 'dhcp-option DNS' /etc/openvpn/server/server.conf; then
+		log_warn "This server pushes no DNS, so the Linux profile has no DNS server to apply."
+	fi
 }
 
 # Helper function to write client config file with proper path and permissions
@@ -3932,6 +4199,8 @@ function writeClientConfig() {
 	local clientOwner
 	clientOwner=$(getClientOwner "$client")
 	setClientConfigPermissions "$clientFilePath" "$clientOwner"
+
+	writeLinuxProfile "$client" "$clientFilePath"
 
 	# Export path for caller to use
 	GENERATED_CONFIG_PATH="$clientFilePath"
@@ -5017,6 +5286,14 @@ function newClient() {
 		done
 	fi
 
+	# Optional Linux profile (only asked when a person is at the terminal)
+	if [[ -z ${LINUX_DNS:-} ]] && [[ -t 0 ]] && [[ -z ${NON_INTERACTIVE_INSTALL:-} ]]; then
+		log_menu ""
+		log_prompt "Optional: also create a profile for Linux command-line clients that applies the VPN's DNS?"
+		log_prompt "Not needed for Windows, macOS or phone apps."
+		prompt_yes_no "Create Linux profile?" "n" LINUX_DNS
+	fi
+
 	cd /etc/openvpn/server/easy-rsa/ || return
 
 	# Read auth mode
@@ -5438,7 +5715,7 @@ function renewMenu() {
 }
 
 function removeUnbound() {
-	run_cmd "Removing OpenVPN Unbound config" rm -f /etc/unbound/unbound.conf.d/openvpn.conf
+	run_cmd "Removing OpenVPN Unbound config" rm -f /etc/unbound/unbound.conf.d/openvpn.conf "$PRIVATE_DOMAINS_CONF"
 
 	# Clean up include directive if conf.d directory is now empty
 	if [[ -d /etc/unbound/unbound.conf.d ]] && [[ -z "$(ls -A /etc/unbound/unbound.conf.d)" ]]; then
@@ -5622,9 +5899,10 @@ function manageMenu() {
 	log_menu "   5) Remove OpenVPN"
 	log_menu "   6) List connected clients"
 	log_menu "   7) MFA (enable / disable / reset a user)"
-	log_menu "   8) Exit"
-	until [[ ${MENU_OPTION:-$menu_option} =~ ^[1-8]$ ]]; do
-		read -rp "Select an option [1-8]: " menu_option
+	log_menu "   8) Private domains (DNS, optional)"
+	log_menu "   9) Exit"
+	until [[ ${MENU_OPTION:-$menu_option} =~ ^[1-9]$ ]]; do
+		read -rp "Select an option [1-9]: " menu_option
 	done
 	menu_option="${MENU_OPTION:-$menu_option}"
 
@@ -5652,9 +5930,40 @@ function manageMenu() {
 		mfaMenu
 		;;
 	8)
+		dnsMenu
+		;;
+	9)
 		exit 0
 		;;
 	esac
+}
+
+function dnsMenu() {
+	local dns_option domain
+
+	log_header "Private domains"
+	if ! requireUnboundDns; then
+		log_info "Only needed with the Unbound DNS option, which this server does not use."
+		log_info "Your DNS option already returns private IPs for your domains."
+		return
+	fi
+	showPrivateDomains
+	log_menu "   1) Allow a domain"
+	log_menu "   2) Remove a domain"
+	log_menu "   3) Back"
+	until [[ $dns_option =~ ^[1-3]$ ]]; do
+		read -rp "Select an option [1-3]: " dns_option
+	done
+	[[ $dns_option == 3 ]] && return
+
+	until is_valid_domain "$domain"; do
+		read -rp "Domain (e.g. example.com): " domain
+	done
+	if [[ $dns_option == 1 ]]; then
+		changePrivateDomain add "$domain"
+	else
+		changePrivateDomain remove "$domain"
+	fi
 }
 
 function mfaMenu() {

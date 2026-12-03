@@ -437,6 +437,16 @@ Notes:
 - The server clock must be accurate (use NTP), otherwise codes are rejected.
 - Not available on Amazon Linux 2023 (no authenticator PAM module is packaged for it).
 
+#### Private IPs behind domain names (optional)
+
+If a domain such as `app.example.com` points to a private IP, clients must use a DNS server that returns it:
+
+- `--dns system` pushes the server network's resolver (on AWS, the VPC resolver). With split tunnel, make sure that resolver is inside your `--route` networks; the installer warns if it is not.
+- `--dns unbound` drops private IPs for public domains (DNS rebinding protection). Allow yours with `--private-domain example.com` at install time, `./openvpn-install.sh server dns add example.com` later, or menu option 8.
+- Split tunnel with `--dns none` leaves clients on their own resolver; many routers drop such answers.
+- Linux command-line clients ignore pushed DNS. Create an extra profile with `client add alice --linux-dns` (also asked in the menu) and install `openvpn-systemd-resolved` on the client. Windows and macOS apps do not need this.
+- Browsers with "Secure DNS" turned on skip the VPN's DNS.
+
 ## FAQ
 
 More Q&A in [FAQ.md](FAQ.md).
