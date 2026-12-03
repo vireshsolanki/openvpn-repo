@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iputils-ping \
     procps \
     dnsutils \
+    oathtool \
     && rm -rf /var/lib/apt/lists/*
 
 # Create TUN device directory (device will be mounted at runtime)

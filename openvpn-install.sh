@@ -230,7 +230,8 @@ show_install_help() {
 		DNS Options:
 			--dns <provider>      DNS provider (default: cloudflare)
 				Providers: system, unbound, cloudflare, quad9, quad9-uncensored,
-				fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom
+				fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom,
+				none (push no DNS - clients keep their own resolver; useful for split tunnel)
 			--dns-primary <ip>    Custom primary DNS (requires --dns custom)
 			--dns-secondary <ip>  Custom secondary DNS (optional)
 
@@ -253,6 +254,12 @@ show_install_help() {
 				fingerprint requires OpenVPN 2.6+
 			--server-cert-days <n>  Server cert validity in days (default: 3650)
 
+		MFA Options:
+			--mfa                 Require a per-client password + authenticator (TOTP)
+			                      code on top of the client certificate
+			                      (not supported on Amazon Linux 2023)
+			--mfa-password <pw>   Password for the initial client (default: generated)
+
 		Other Options:
 			--multi-client        Allow same cert on multiple devices
 
@@ -267,6 +274,7 @@ show_install_help() {
 			$SCRIPT_NAME install --port 443 --protocol tcp
 			$SCRIPT_NAME install --dns quad9 --cipher AES-256-GCM
 			$SCRIPT_NAME install --split-tunnel --route 192.168.1.0/24 --route 10.0.0.0/8
+			$SCRIPT_NAME install --mfa
 			$SCRIPT_NAME install -i
 	EOF
 }
@@ -297,6 +305,7 @@ show_client_help() {
 			list           List all clients
 			revoke <name>  Revoke a client certificate
 			renew <name>   Renew a client certificate
+			reset-mfa <name>  Reset a client's MFA password / authenticator (MFA only)
 
 		Run '$SCRIPT_NAME client <subcommand> --help' for more info.
 	EOF
@@ -312,11 +321,34 @@ show_client_add_help() {
 			--password [pass]   Password-protect client (prompts if no value given)
 			--cert-days <n>     Certificate validity in days (default: 3650)
 			--output <path>     Output path for .ovpn file (default: ~/<name>.ovpn)
+			--mfa-password <pw> MFA login password (only when MFA is enabled;
+			                    prompts if omitted, or generates one when not interactive)
 
 		Examples:
 			$SCRIPT_NAME client add alice
 			$SCRIPT_NAME client add bob --password
 			$SCRIPT_NAME client add charlie --cert-days 365 --output /tmp/charlie.ovpn
+	EOF
+}
+
+show_client_reset_mfa_help() {
+	cat <<-EOF
+		Reset a client's MFA credentials (lost phone / forgotten password)
+
+		Usage: $SCRIPT_NAME client reset-mfa <name> [options]
+
+		Options:
+			--totp              Issue a new authenticator secret only
+			--password [pw]     Set a new login password only (prompts, or generates one,
+			                    if no value given)
+			(no option)         Reset both
+
+		The new secret / password is written to <name>-mfa.txt next to the .ovpn file.
+
+		Examples:
+			$SCRIPT_NAME client reset-mfa alice
+			$SCRIPT_NAME client reset-mfa alice --totp
+			$SCRIPT_NAME client reset-mfa alice --password 'N3w-Pass'
 	EOF
 }
 
@@ -374,8 +406,30 @@ show_server_help() {
 		Subcommands:
 			status   List currently connected clients
 			renew    Renew server certificate
+			mfa      Enable or disable MFA (password + authenticator code)
 
 		Run '$SCRIPT_NAME server <subcommand> --help' for more info.
+	EOF
+}
+
+show_server_mfa_help() {
+	cat <<-EOF
+		Enable or disable MFA on an existing server
+
+		Usage: $SCRIPT_NAME server mfa <enable|disable> [options]
+
+		enable   Require password + authenticator (TOTP) code in addition to the
+		         client certificate. Every existing client is enrolled and gets a
+		         regenerated .ovpn plus a <name>-mfa.txt with its secret/password.
+		         Clients must import the new .ovpn before they can connect again.
+		disable  Go back to certificate-only authentication.
+
+		Options:
+			-f, --force   Skip the confirmation prompt
+
+		Examples:
+			$SCRIPT_NAME server mfa enable
+			$SCRIPT_NAME server mfa disable --force
 	EOF
 }
 
@@ -438,7 +492,7 @@ requireNoOpenVPN() {
 # Parse DNS provider string to DNS number
 parse_dns_provider() {
 	case "$1" in
-	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom)
+	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom | none)
 		DNS="$1"
 		;;
 	*) log_fatal "Invalid DNS provider: $1. See '$SCRIPT_NAME install --help' for valid providers." ;;
@@ -470,7 +524,7 @@ parse_curve() {
 readonly PROTOCOLS=("udp" "tcp")
 
 # DNS providers (use string names)
-readonly DNS_PROVIDERS=("system" "unbound" "cloudflare" "quad9" "quad9-uncensored" "fdn" "dnswatch" "opendns" "google" "yandex" "adguard" "nextdns" "custom")
+readonly DNS_PROVIDERS=("system" "unbound" "cloudflare" "quad9" "quad9-uncensored" "fdn" "dnswatch" "opendns" "google" "yandex" "adguard" "nextdns" "custom" "none")
 
 # Cipher options
 readonly CIPHERS=("AES-128-GCM" "AES-192-GCM" "AES-256-GCM" "AES-128-CBC" "AES-192-CBC" "AES-256-CBC" "CHACHA20-POLY1305")
@@ -539,6 +593,9 @@ set_installation_defaults() {
 	HMAC_ALG="${HMAC_ALG:-SHA256}"
 	TLS_SIG="${TLS_SIG:-crypt-v2}"
 	AUTH_MODE="${AUTH_MODE:-pki}"
+
+	# MFA: per-client password + TOTP on top of the certificate (y/n)
+	MFA="${MFA:-n}"
 
 	# Derive CC_CIPHER from CERT_TYPE if not set
 	if [[ -z $CC_CIPHER ]]; then
@@ -711,6 +768,22 @@ validate_client_name() {
 	fi
 }
 
+# MFA login password: 8-128 printable ASCII characters (spaces allowed)
+# Non-fatal (returns true/false)
+is_valid_mfa_password() {
+	local pw="$1"
+	local LC_ALL=C
+	local re='^[ -~]{8,128}$'
+	[[ "$pw" =~ $re ]]
+}
+
+# Validate an MFA password and exit with error if invalid
+validate_mfa_password() {
+	if ! is_valid_mfa_password "$1"; then
+		log_fatal "Invalid MFA password: it must be 8-128 printable ASCII characters."
+	fi
+}
+
 # Validate all configuration values (catches invalid env vars in non-interactive mode)
 validate_configuration() {
 	# Validate PROTOCOL
@@ -721,8 +794,8 @@ validate_configuration() {
 
 	# Validate DNS
 	case "$DNS" in
-	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom) ;;
-	*) log_fatal "Invalid DNS provider: $DNS. Valid providers: system, unbound, cloudflare, quad9, quad9-uncensored, fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom" ;;
+	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom | none) ;;
+	*) log_fatal "Invalid DNS provider: $DNS. Valid providers: system, unbound, cloudflare, quad9, quad9-uncensored, fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom, none" ;;
 	esac
 
 	# Validate CERT_TYPE
@@ -742,6 +815,16 @@ validate_configuration() {
 	pki | fingerprint) ;;
 	*) log_fatal "Invalid auth mode: $AUTH_MODE. Must be 'pki' or 'fingerprint'." ;;
 	esac
+
+	# Validate MFA
+	case "$MFA" in
+	y | n) ;;
+	*) log_fatal "Invalid MFA value: $MFA. Must be 'y' or 'n'." ;;
+	esac
+	if [[ $MFA == "y" ]]; then
+		mfaSupportedOrFatal
+		[[ -n ${MFA_PASSWORD:-} ]] && validate_mfa_password "$MFA_PASSWORD"
+	fi
 
 	# Fingerprint mode requires OpenVPN 2.6+
 	if [[ $AUTH_MODE == "fingerprint" ]]; then
@@ -1206,6 +1289,16 @@ cmd_install() {
 			SERVER_CERT_DURATION_DAYS="$2"
 			shift 2
 			;;
+		--mfa)
+			MFA=y
+			shift
+			;;
+		--mfa-password)
+			[[ -z "${2:-}" ]] && log_fatal "--mfa-password requires an argument"
+			validate_mfa_password "$2"
+			MFA_PASSWORD="$2"
+			shift 2
+			;;
 		--client)
 			[[ -z "${2:-}" ]] && log_fatal "--client requires an argument"
 			validate_client_name "$2"
@@ -1345,6 +1438,9 @@ cmd_client() {
 	renew)
 		cmd_client_renew "$@"
 		;;
+	reset-mfa)
+		cmd_client_reset_mfa "$@"
+		;;
 	*)
 		log_fatal "Unknown client subcommand: $subcmd. See '$SCRIPT_NAME client --help' for usage."
 		;;
@@ -1378,6 +1474,12 @@ cmd_client_add() {
 		--output)
 			[[ -z "${2:-}" ]] && log_fatal "--output requires an argument"
 			CLIENT_FILEPATH="$2"
+			shift 2
+			;;
+		--mfa-password)
+			[[ -z "${2:-}" ]] && log_fatal "--mfa-password requires an argument"
+			validate_mfa_password "$2"
+			MFA_PASSWORD="$2"
 			shift 2
 			;;
 		-h | --help)
@@ -1490,6 +1592,65 @@ cmd_client_revoke() {
 	revokeClient
 }
 
+# Handle client reset-mfa command
+cmd_client_reset_mfa() {
+	local client_name=""
+	local reset_totp=false
+	local reset_password=false
+	local password_value=""
+
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--totp)
+			reset_totp=true
+			shift
+			;;
+		--password)
+			reset_password=true
+			# Check if next arg is a value or another flag
+			if [[ -n "${2:-}" ]] && [[ ! "$2" =~ ^- ]]; then
+				validate_mfa_password "$2"
+				password_value="$2"
+				shift
+			fi
+			shift
+			;;
+		-h | --help)
+			show_client_reset_mfa_help
+			exit 0
+			;;
+		-*)
+			log_fatal "Unknown option: $1. See '$SCRIPT_NAME client reset-mfa --help' for usage."
+			;;
+		*)
+			if [[ -z "$client_name" ]]; then
+				client_name="$1"
+			else
+				log_fatal "Unexpected argument: $1"
+			fi
+			shift
+			;;
+		esac
+	done
+
+	[[ -z "$client_name" ]] && log_fatal "Client name is required. See '$SCRIPT_NAME client reset-mfa --help' for usage."
+	validate_client_name "$client_name"
+
+	requireOpenVPN
+	isMfaEnabled || log_fatal "MFA is not enabled on this server. Run '$SCRIPT_NAME server mfa enable' first."
+
+	# No option means reset both
+	if [[ $reset_totp == false ]] && [[ $reset_password == false ]]; then
+		reset_totp=true
+		reset_password=true
+	fi
+
+	CLIENT="$client_name"
+	[[ -n $password_value ]] && MFA_PASSWORD="$password_value"
+	resetClientMfa "$CLIENT" "$reset_totp" "$reset_password"
+	exit 0
+}
+
 # Handle client renew command
 cmd_client_renew() {
 	local client_name=""
@@ -1545,6 +1706,9 @@ cmd_server() {
 		;;
 	renew)
 		cmd_server_renew "$@"
+		;;
+	mfa)
+		cmd_server_mfa "$@"
 		;;
 	*)
 		log_fatal "Unknown server subcommand: $subcmd. See '$SCRIPT_NAME server --help' for usage."
@@ -1615,6 +1779,55 @@ cmd_server_renew() {
 	fi
 
 	renewServer
+}
+
+# Handle server mfa command
+cmd_server_mfa() {
+	local action=""
+	local force=false
+
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		-f | --force)
+			force=true
+			shift
+			;;
+		-h | --help)
+			show_server_mfa_help
+			exit 0
+			;;
+		-*)
+			log_fatal "Unknown option: $1. See '$SCRIPT_NAME server mfa --help' for usage."
+			;;
+		*)
+			if [[ -z "$action" ]]; then
+				action="$1"
+			else
+				log_fatal "Unexpected argument: $1"
+			fi
+			shift
+			;;
+		esac
+	done
+
+	case "$action" in
+	enable | disable) ;;
+	"") log_fatal "Specify 'enable' or 'disable'. See '$SCRIPT_NAME server mfa --help' for usage." ;;
+	*) log_fatal "Unknown action: $action. Use 'enable' or 'disable'." ;;
+	esac
+
+	requireOpenVPN
+
+	if [[ $force == true ]]; then
+		CONTINUE=y
+	fi
+
+	if [[ $action == "enable" ]]; then
+		enableMfa
+	else
+		disableMfa
+	fi
+	exit 0
 }
 
 # Handle interactive command (legacy menu)
@@ -2446,7 +2659,7 @@ function installQuestions() {
 	esac
 	log_menu ""
 	log_prompt "What DNS resolvers do you want to use with the VPN?"
-	local dns_labels=("Current system resolvers (from /etc/resolv.conf)" "Self-hosted DNS Resolver (Unbound)" "Cloudflare (Anycast: worldwide)" "Quad9 (Anycast: worldwide)" "Quad9 uncensored (Anycast: worldwide)" "FDN (France)" "DNS.WATCH (Germany)" "OpenDNS (Anycast: worldwide)" "Google (Anycast: worldwide)" "Yandex Basic (Russia)" "AdGuard DNS (Anycast: worldwide)" "NextDNS (Anycast: worldwide)" "Custom")
+	local dns_labels=("Current system resolvers (from /etc/resolv.conf)" "Self-hosted DNS Resolver (Unbound)" "Cloudflare (Anycast: worldwide)" "Quad9 (Anycast: worldwide)" "Quad9 uncensored (Anycast: worldwide)" "FDN (France)" "DNS.WATCH (Germany)" "OpenDNS (Anycast: worldwide)" "Google (Anycast: worldwide)" "Yandex Basic (Russia)" "AdGuard DNS (Anycast: worldwide)" "NextDNS (Anycast: worldwide)" "Custom" "None (push no DNS - clients keep their own resolver)")
 	local dns_valid=false
 	until [[ $dns_valid == true ]]; do
 		select_with_labels "DNS" dns_labels DNS_PROVIDERS "cloudflare" DNS
@@ -2562,6 +2775,15 @@ function installQuestions() {
 		fi
 		;;
 	esac
+	log_menu ""
+	log_prompt "Multi-factor authentication (MFA)"
+	log_prompt "Require each client to enter a password + an authenticator app code (TOTP) in addition to its certificate?"
+	if [[ $OS == "amzn2023" ]]; then
+		log_warn "MFA is not supported on Amazon Linux 2023 (no authenticator PAM module). Skipping."
+		MFA=n
+	else
+		prompt_yes_no "Enable MFA?" "n" MFA
+	fi
 	log_menu ""
 	log_prompt "Do you want to customize encryption settings?"
 	log_prompt "Unless you know what you're doing, you should stick with the default parameters provided by the script."
@@ -2771,6 +2993,7 @@ function installOpenVPN() {
 		[[ -n $MTU ]] && log_info "  MTU=$MTU"
 		log_info "  MULTI_CLIENT=$MULTI_CLIENT"
 		log_info "  AUTH_MODE=$AUTH_MODE"
+		log_info "  MFA=$MFA"
 		log_info "  CLIENT=$CLIENT"
 		log_info "  CLIENT_CERT_DURATION_DAYS=$CLIENT_CERT_DURATION_DAYS"
 		log_info "  SERVER_CERT_DURATION_DAYS=$SERVER_CERT_DURATION_DAYS"
@@ -2841,6 +3064,11 @@ function installOpenVPN() {
 			fi
 		else
 			log_info "Data Channel Offload (DCO) is not available (requires OpenVPN 2.6+ and kernel support)"
+		fi
+
+		# MFA needs the authenticator PAM module (and qrencode for QR codes)
+		if [[ $MFA == "y" ]]; then
+			installMfaPackages
 		fi
 
 		# Create the server directory (OpenVPN 2.4+ directory structure)
@@ -3030,6 +3258,11 @@ topology subnet" >>/etc/openvpn/server/server.conf
 
 	# DNS resolvers
 	case $DNS in
+	none)
+		# Push nothing: clients keep whatever resolver they already use. Common
+		# for split tunnel, where only some traffic goes through the VPN.
+		log_info "DNS: none - not pushing any resolver to clients"
+		;;
 	system)
 		# Locate the proper resolv.conf
 		# Needed for systems running systemd-resolved
@@ -3253,6 +3486,14 @@ verb 3"
 		chown "$OPENVPN_USER:$OPENVPN_GROUP" /var/log/openvpn
 	fi
 
+	# MFA: PAM stack, helper scripts and the server.conf block. Done after the
+	# ownership step above so the secrets directory keeps its own owner.
+	if [[ $MFA == "y" ]]; then
+		log_info "Configuring MFA (password + authenticator code)..."
+		writeMfaServerFiles
+		addMfaServerConfig
+	fi
+
 	# Enable routing
 	log_info "Enabling IP forwarding..."
 	run_cmd_fatal "Creating sysctl.d directory" mkdir -p /etc/sysctl.d
@@ -3433,55 +3674,69 @@ table ip6 openvpn-nat {
 		# Use iptables for systems without firewalld or nftables
 		run_cmd_fatal "Creating iptables directory" mkdir -p /etc/iptables
 
-		# Script to add rules
+		# Script to add rules (idempotent: safe to re-run, safe beside other fw managers)
 		echo "#!/bin/sh" >/etc/iptables/add-openvpn-rules.sh
+
+		# Helper: insert a rule only if an identical one is not already present.
+		# Keeps the script idempotent, so a re-run - or a concurrent firewall
+		# manager (netfilter-persistent, a hand-rolled iptables-restore unit)
+		# racing it - cannot duplicate rules or, under set -e, abort part-way and
+		# leave NAT torn down.
+		# shellcheck disable=SC2016 # $1/$@ are for the generated /bin/sh script, not here
+		echo '_add() { _c=$1 _t=$2 _k=$3; shift 3; "$_c" -t "$_t" -C "$_k" "$@" 2>/dev/null || "$_c" -t "$_t" -I "$_k" 1 "$@"; }' >>/etc/iptables/add-openvpn-rules.sh
 
 		# IPv4 rules (only if clients get IPv4)
 		if [[ $CLIENT_IPV4 == 'y' ]]; then
-			echo "iptables -t nat -I POSTROUTING 1 -s $VPN_SUBNET_IPV4/24 -o $NIC -j MASQUERADE
-iptables -I INPUT 1 -i tun+ -s $VPN_SUBNET_IPV4/24 -j ACCEPT
-iptables -I FORWARD 1 -i tun+ -s $VPN_SUBNET_IPV4/24 -j ACCEPT
-iptables -I FORWARD 1 -o tun+ -d $VPN_SUBNET_IPV4/24 -j ACCEPT
-iptables -I INPUT 1 -i $NIC -p $PROTOCOL --dport $PORT -j ACCEPT" >>/etc/iptables/add-openvpn-rules.sh
+			echo "_add iptables nat POSTROUTING -s $VPN_SUBNET_IPV4/24 -o $NIC -j MASQUERADE
+_add iptables filter INPUT -i tun+ -s $VPN_SUBNET_IPV4/24 -j ACCEPT
+_add iptables filter FORWARD -i tun+ -s $VPN_SUBNET_IPV4/24 -j ACCEPT
+_add iptables filter FORWARD -o tun+ -d $VPN_SUBNET_IPV4/24 -j ACCEPT
+_add iptables filter INPUT -i $NIC -p $PROTOCOL --dport $PORT -j ACCEPT" >>/etc/iptables/add-openvpn-rules.sh
 		fi
 
 		# IPv6 rules (only if clients get IPv6)
 		if [[ $CLIENT_IPV6 == 'y' ]]; then
-			echo "ip6tables -t nat -I POSTROUTING 1 -s ${VPN_SUBNET_IPV6}/112 -o $NIC -j MASQUERADE
-ip6tables -I INPUT 1 -i tun+ -s ${VPN_SUBNET_IPV6}/112 -j ACCEPT
-ip6tables -I FORWARD 1 -i tun+ -s ${VPN_SUBNET_IPV6}/112 -j ACCEPT
-ip6tables -I FORWARD 1 -o tun+ -d ${VPN_SUBNET_IPV6}/112 -j ACCEPT
-ip6tables -I INPUT 1 -i $NIC -p $PROTOCOL --dport $PORT -j ACCEPT" >>/etc/iptables/add-openvpn-rules.sh
+			echo "_add ip6tables nat POSTROUTING -s ${VPN_SUBNET_IPV6}/112 -o $NIC -j MASQUERADE
+_add ip6tables filter INPUT -i tun+ -s ${VPN_SUBNET_IPV6}/112 -j ACCEPT
+_add ip6tables filter FORWARD -i tun+ -s ${VPN_SUBNET_IPV6}/112 -j ACCEPT
+_add ip6tables filter FORWARD -o tun+ -d ${VPN_SUBNET_IPV6}/112 -j ACCEPT
+_add ip6tables filter INPUT -i $NIC -p $PROTOCOL --dport $PORT -j ACCEPT" >>/etc/iptables/add-openvpn-rules.sh
 		fi
 
 		# Script to remove rules
 		echo "#!/bin/sh" >/etc/iptables/rm-openvpn-rules.sh
+		# Helper: delete every copy of a rule (older non-idempotent versions of
+		# add-openvpn-rules.sh could leave duplicates); missing is not an error.
+		# shellcheck disable=SC2016 # $1/$@ are for the generated /bin/sh script, not here
+		echo '_del() { _c=$1 _t=$2 _k=$3; shift 3; while "$_c" -t "$_t" -C "$_k" "$@" 2>/dev/null; do "$_c" -t "$_t" -D "$_k" "$@" || break; done; }' >>/etc/iptables/rm-openvpn-rules.sh
 
 		# IPv4 removal rules
 		if [[ $CLIENT_IPV4 == 'y' ]]; then
-			echo "iptables -t nat -D POSTROUTING -s $VPN_SUBNET_IPV4/24 -o $NIC -j MASQUERADE
-iptables -D INPUT -i tun+ -s $VPN_SUBNET_IPV4/24 -j ACCEPT
-iptables -D FORWARD -i tun+ -s $VPN_SUBNET_IPV4/24 -j ACCEPT
-iptables -D FORWARD -o tun+ -d $VPN_SUBNET_IPV4/24 -j ACCEPT
-iptables -D INPUT -i $NIC -p $PROTOCOL --dport $PORT -j ACCEPT" >>/etc/iptables/rm-openvpn-rules.sh
+			echo "_del iptables nat POSTROUTING -s $VPN_SUBNET_IPV4/24 -o $NIC -j MASQUERADE
+_del iptables filter INPUT -i tun+ -s $VPN_SUBNET_IPV4/24 -j ACCEPT
+_del iptables filter FORWARD -i tun+ -s $VPN_SUBNET_IPV4/24 -j ACCEPT
+_del iptables filter FORWARD -o tun+ -d $VPN_SUBNET_IPV4/24 -j ACCEPT
+_del iptables filter INPUT -i $NIC -p $PROTOCOL --dport $PORT -j ACCEPT" >>/etc/iptables/rm-openvpn-rules.sh
 		fi
 
 		# IPv6 removal rules
 		if [[ $CLIENT_IPV6 == 'y' ]]; then
-			echo "ip6tables -t nat -D POSTROUTING -s ${VPN_SUBNET_IPV6}/112 -o $NIC -j MASQUERADE
-ip6tables -D INPUT -i tun+ -s ${VPN_SUBNET_IPV6}/112 -j ACCEPT
-ip6tables -D FORWARD -i tun+ -s ${VPN_SUBNET_IPV6}/112 -j ACCEPT
-ip6tables -D FORWARD -o tun+ -d ${VPN_SUBNET_IPV6}/112 -j ACCEPT
-ip6tables -D INPUT -i $NIC -p $PROTOCOL --dport $PORT -j ACCEPT" >>/etc/iptables/rm-openvpn-rules.sh
+			echo "_del ip6tables nat POSTROUTING -s ${VPN_SUBNET_IPV6}/112 -o $NIC -j MASQUERADE
+_del ip6tables filter INPUT -i tun+ -s ${VPN_SUBNET_IPV6}/112 -j ACCEPT
+_del ip6tables filter FORWARD -i tun+ -s ${VPN_SUBNET_IPV6}/112 -j ACCEPT
+_del ip6tables filter FORWARD -o tun+ -d ${VPN_SUBNET_IPV6}/112 -j ACCEPT
+_del ip6tables filter INPUT -i $NIC -p $PROTOCOL --dport $PORT -j ACCEPT" >>/etc/iptables/rm-openvpn-rules.sh
 		fi
 
 		run_cmd "Making add-openvpn-rules.sh executable" chmod +x /etc/iptables/add-openvpn-rules.sh
 		run_cmd "Making rm-openvpn-rules.sh executable" chmod +x /etc/iptables/rm-openvpn-rules.sh
 
 		# Handle the rules via a systemd script
+		# Ordered after any firewall-persistence layer so it runs as an additive
+		# top-up rather than racing them (the rules themselves are idempotent).
 		echo "[Unit]
 Description=iptables rules for OpenVPN
-After=firewalld.service
+After=firewalld.service netfilter-persistent.service iptables.service nftables.service
 Before=network-online.target
 Wants=network-online.target
 
@@ -3531,6 +3786,8 @@ persist-key
 persist-tun"
 		[[ $AUTH_MODE == "pki" ]] && echo "remote-cert-tls server
 verify-x509-name $SERVER_NAME name"
+		[[ $MFA == "y" ]] && echo "auth-user-pass
+static-challenge \"$MFA_CHALLENGE_TEXT\" 1"
 		echo "auth $HMAC_ALG
 auth-nocache
 cipher $CIPHER
@@ -3748,6 +4005,559 @@ function getAuthMode() {
 	else
 		echo "pki"
 	fi
+}
+
+# =============================================================================
+# MFA (per-client password + TOTP) helpers
+# =============================================================================
+# Login model: username = client name (must equal the certificate CN), password =
+# the client's MFA password, and a separate "Authenticator code" field (OpenVPN
+# static challenge, shown by OpenVPN Connect, OpenVPN GUI, Tunnelblick and the CLI).
+# OpenVPN's bundled PAM plugin hands the credentials to /etc/pam.d/openvpn, which
+# checks the TOTP code with pam_google_authenticator and the static password with
+# pam_exec (mfa-auth.sh). The certificate is still required, so the full chain is
+# cert + password + TOTP.
+#
+# Secrets never go through log_* / run_cmd: those write to openvpn-install.log.
+readonly MFA_MARKER_BEGIN="# BEGIN openvpn-install MFA"
+readonly MFA_MARKER_END="# END openvpn-install MFA"
+readonly MFA_DIR="/etc/openvpn/server/mfa"
+readonly MFA_SCRIPTS_DIR="/etc/openvpn/server/scripts"
+readonly MFA_PAM_FILE="/etc/pam.d/openvpn"
+readonly MFA_CHALLENGE_TEXT="Authenticator code (6 digits)"
+
+# True when MFA is enabled (the marker block in server.conf is the source of truth)
+function isMfaEnabled() {
+	grep -qxF "$MFA_MARKER_BEGIN" /etc/openvpn/server/server.conf 2>/dev/null
+}
+
+# Exit with a clear message on distros that cannot do MFA
+function mfaSupportedOrFatal() {
+	if [[ $OS == "amzn2023" ]]; then
+		log_fatal "MFA is not supported on Amazon Linux 2023: no authenticator PAM module is packaged for it."
+	fi
+}
+
+# Install the authenticator PAM module (required) and qrencode (optional, for QR codes)
+function installMfaPackages() {
+	mfaSupportedOrFatal
+	log_info "Installing MFA packages (authenticator PAM module)..."
+	if [[ $OS =~ (debian|ubuntu) ]]; then
+		run_cmd_fatal "Installing authenticator PAM module" apt-get install -y libpam-google-authenticator
+		run_cmd "Installing qrencode (optional)" apt-get install -y qrencode
+	elif [[ $OS =~ (centos|oracle) ]]; then
+		# EPEL is enabled by installOpenVPNRepo
+		run_cmd_fatal "Installing authenticator PAM module" yum install -y google-authenticator
+		run_cmd "Installing qrencode (optional)" yum install -y qrencode
+	elif [[ $OS == 'fedora' ]]; then
+		run_cmd_fatal "Installing authenticator PAM module" dnf install -y google-authenticator
+		run_cmd "Installing qrencode (optional)" dnf install -y qrencode
+	elif [[ $OS == 'opensuse' ]]; then
+		run_cmd_fatal "Installing authenticator PAM module" zypper install -y google-authenticator-libpam
+		run_cmd "Installing qrencode (optional)" zypper install -y qrencode
+	elif [[ $OS == 'arch' ]]; then
+		run_cmd_fatal "Installing authenticator PAM module" pacman --needed --noconfirm -S libpam-google-authenticator
+		run_cmd "Installing qrencode (optional)" pacman --needed --noconfirm -S qrencode
+	fi
+
+	if ! find /lib /lib64 /usr/lib /usr/lib64 -name pam_google_authenticator.so 2>/dev/null | grep -q .; then
+		log_fatal "pam_google_authenticator.so was not found after installing the package."
+	fi
+	if ! command -v base32 &>/dev/null; then
+		log_fatal "The 'base32' command (coreutils) is required for MFA."
+	fi
+	# SHA-512 crypt hashes (openssl passwd -6) need OpenSSL 1.1.1+
+	if ! openssl passwd -6 -salt testsalt test &>/dev/null; then
+		log_fatal "MFA needs OpenSSL 1.1.1 or later ('openssl passwd -6' is unavailable)."
+	fi
+}
+
+# Print the path of OpenVPN's bundled PAM auth plugin
+function findAuthPamPlugin() {
+	local dir plugin
+	for dir in /usr/lib/x86_64-linux-gnu/openvpn/plugins /usr/lib/openvpn/plugins /usr/lib/openvpn /usr/lib64/openvpn/plugins /usr/lib64/openvpn; do
+		if [[ -f "$dir/openvpn-plugin-auth-pam.so" ]]; then
+			echo "$dir/openvpn-plugin-auth-pam.so"
+			return 0
+		fi
+	done
+	plugin=$(find /usr/lib /usr/lib64 /usr/local/lib -name 'openvpn-plugin-auth-pam.so' 2>/dev/null | head -n 1)
+	if [[ -n $plugin ]]; then
+		echo "$plugin"
+		return 0
+	fi
+	return 1
+}
+
+# User the OpenVPN process (and so the PAM helper) runs as: root unless the
+# systemd unit itself drops privileges (Fedora/RHEL: User=openvpn)
+function mfaProcessUser() {
+	local unit unit_user=""
+	# Our copy in /etc/systemd/system exists once installed; before that, look at the package's unit
+	for unit in /etc/systemd/system/openvpn-server@.service /usr/lib/systemd/system/openvpn-server@.service /lib/systemd/system/openvpn-server@.service; do
+		if [[ -f $unit ]]; then
+			unit_user=$(grep '^User=' "$unit" | head -n 1 | cut -d= -f2)
+			break
+		fi
+	done
+	echo "${unit_user:-root}"
+}
+
+# Write the PAM stack, the helper scripts and the (empty) secrets directory
+function writeMfaServerFiles() {
+	local owner owner_group
+	owner=$(mfaProcessUser)
+	owner_group=$(id -gn "$owner")
+
+	run_cmd_fatal "Creating MFA directories" mkdir -p "$MFA_DIR" "$MFA_SCRIPTS_DIR"
+	run_cmd "Securing MFA secrets directory" chmod 700 "$MFA_DIR"
+	run_cmd "Setting MFA secrets directory owner" chown "$owner:$owner_group" "$MFA_DIR"
+	run_cmd "Setting MFA scripts directory permissions" chmod 755 "$MFA_SCRIPTS_DIR"
+
+	# PAM helper: validates the user name (path safety) and the static password
+	cat >"$MFA_SCRIPTS_DIR/mfa-auth.sh" <<-'EOF'
+		#!/bin/sh
+		# Called by pam_exec. Modes:
+		#   user  reject names that are not valid client names (keeps file paths safe)
+		#   pass  check the password on stdin against the client's stored hash
+		mode=$1
+		user=${PAM_USER:-}
+		case "$user" in
+		'' | *[!A-Za-z0-9_-]*) exit 1 ;;
+		esac
+		[ "${#user}" -le 64 ] || exit 1
+		[ "$mode" = user ] && exit 0
+		[ "$mode" = pass ] || exit 1
+		file="/etc/openvpn/server/mfa/$user.pass"
+		[ -f "$file" ] || exit 1
+		stored=$(cat "$file")
+		salt=$(printf '%s' "$stored" | cut -d'$' -f3)
+		[ -n "$salt" ] || exit 1
+		# pam_exec appends a NUL byte to the password it writes to stdin
+		pw=$(head -c 512 | tr -d '\000')
+		[ -n "$pw" ] || exit 1
+		calc=$(printf '%s' "$pw" | openssl passwd -6 -salt "$salt" -stdin)
+		[ "$calc" = "$stored" ] || exit 1
+		exit 0
+	EOF
+
+	# client-connect hook: the login name must match the certificate CN, otherwise
+	# the holder of client A's certificate could log in with client B's credentials
+	cat >"$MFA_SCRIPTS_DIR/mfa-verify-cn.sh" <<-'EOF'
+		#!/bin/sh
+		[ -n "${username:-}" ] && [ "$username" = "${common_name:-}" ] && exit 0
+		exit 1
+	EOF
+	run_cmd "Setting MFA script permissions" chmod 755 "$MFA_SCRIPTS_DIR/mfa-auth.sh" "$MFA_SCRIPTS_DIR/mfa-verify-cn.sh"
+
+	# 1) validate user name, 2) check the TOTP code (prompt "Verification code",
+	# answered from the static-challenge response by the plugin's OTP mapping),
+	# 3) check the static password (prompt "Password"). The TOTP check goes first so
+	# its rate limit and replay protection also cover wrong-password guesses.
+	cat >"$MFA_PAM_FILE" <<-EOF
+		#%PAM-1.0
+		auth    requisite  pam_exec.so quiet $MFA_SCRIPTS_DIR/mfa-auth.sh user
+		auth    requisite  pam_google_authenticator.so secret=$MFA_DIR/\${USER}.totp user=$owner
+		auth    required   pam_exec.so quiet expose_authtok $MFA_SCRIPTS_DIR/mfa-auth.sh pass
+		account required   pam_permit.so
+	EOF
+	run_cmd "Setting PAM file permissions" chmod 644 "$MFA_PAM_FILE"
+
+	# SELinux: let the confined OpenVPN domain read/write the secrets
+	if hash sestatus 2>/dev/null && sestatus | grep "Current mode" | grep -qs "enforcing"; then
+		if hash semanage 2>/dev/null; then
+			run_cmd "Labelling MFA directory for SELinux" semanage fcontext -a -t openvpn_etc_rw_t "$MFA_DIR(/.*)?"
+			run_cmd "Applying SELinux label" restorecon -R "$MFA_DIR"
+		else
+			log_warn "SELinux is enforcing but semanage is missing; MFA files may be blocked."
+		fi
+	fi
+}
+
+# Append the marked MFA block to server.conf
+function addMfaServerConfig() {
+	local plugin existing_script_security
+	plugin=$(findAuthPamPlugin) || log_fatal "Could not find openvpn-plugin-auth-pam.so. Is the OpenVPN package complete?"
+
+	# Hand-edited configs may already define these; refuse rather than guess
+	if grep -qE '^(plugin|client-connect|auth-user-pass-verify)[[:space:]]' /etc/openvpn/server/server.conf; then
+		log_fatal "server.conf already has a plugin / client-connect / auth-user-pass-verify directive. Remove it first, then retry."
+	fi
+	existing_script_security=$(grep -E '^script-security[[:space:]]' /etc/openvpn/server/server.conf | tail -n 1 | awk '{print $2}')
+
+	{
+		echo "$MFA_MARKER_BEGIN"
+		# Map the PAM prompts to the credentials: "login:" <- user name, "Verification
+		# code" <- authenticator code (OTP), "Password" <- MFA password. Every prompt
+		# must be mapped, otherwise the plugin fails with "Conversation error".
+		echo "plugin $plugin \"openvpn login USERNAME Verification OTP Password PASSWORD\""
+		# Token for the hourly renegotiation so users are not asked for a fresh code
+		echo "auth-gen-token"
+		if [[ ! $existing_script_security =~ ^[0-9]+$ ]] || [[ $existing_script_security -lt 2 ]]; then
+			echo "script-security 2"
+		fi
+		echo "client-connect $MFA_SCRIPTS_DIR/mfa-verify-cn.sh"
+		echo "$MFA_MARKER_END"
+	} >>/etc/openvpn/server/server.conf
+}
+
+# Remove the marked MFA block from server.conf
+function removeMfaServerConfig() {
+	sed -i "/^${MFA_MARKER_BEGIN}\$/,/^${MFA_MARKER_END}\$/d" /etc/openvpn/server/server.conf
+}
+
+# Turn auth-user-pass + the separate "Authenticator code" field on/off in the
+# client template (used for new .ovpn files)
+# Usage: setClientTemplateMfa on|off
+function setClientTemplateMfa() {
+	local template=/etc/openvpn/server/client-template.txt
+	[[ -f $template ]] || return 0
+	sed -i -e '/^auth-user-pass$/d' -e '/^static-challenge /d' "$template"
+	if [[ $1 == "on" ]]; then
+		sed -i "s/^auth-nocache\$/auth-user-pass\nstatic-challenge \"$MFA_CHALLENGE_TEXT\" 1\nauth-nocache/" "$template"
+	fi
+}
+
+# List active (non-revoked) client names, one per line
+function getActiveClients() {
+	local server_name=""
+	[[ -f /etc/openvpn/server/easy-rsa/SERVER_NAME_GENERATED ]] && server_name=$(cat /etc/openvpn/server/easy-rsa/SERVER_NAME_GENERATED)
+	if [[ $(getAuthMode) == "fingerprint" ]]; then
+		getClientsFromFingerprints
+	else
+		tail -n +2 /etc/openvpn/server/easy-rsa/pki/index.txt 2>/dev/null | grep "^V" | cut -d '=' -f 2 | awk -v s="$server_name" '$0 != s'
+	fi
+}
+
+# Random 16-character alphanumeric password
+function generateMfaPassword() {
+	LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16
+}
+
+# Store a SHA-512 crypt hash of the password (never the password itself)
+# Usage: writeMfaPassword <client> <password>
+function writeMfaPassword() {
+	local client="$1" password="$2" salt
+	salt=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16)
+	(
+		umask 077
+		# Password goes in via stdin so it never shows up in the process list
+		printf '%s' "$password" | openssl passwd -6 -salt "$salt" -stdin >"$MFA_DIR/$client.pass"
+	)
+	chown "$(mfaProcessUser):$(id -gn "$(mfaProcessUser)")" "$MFA_DIR/$client.pass"
+}
+
+# Create a fresh TOTP secret file for a client; echoes the base32 secret
+# Usage: writeMfaTotp <client>
+function writeMfaTotp() {
+	local client="$1" secret
+	secret=$(head -c 20 /dev/urandom | base32 | tr -d '=')
+	(
+		umask 077
+		printf '%s\n" RATE_LIMIT 3 30\n" WINDOW_SIZE 3\n" DISALLOW_REUSE\n" TOTP_AUTH\n' "$secret" >"$MFA_DIR/$client.totp"
+	)
+	chown "$(mfaProcessUser):$(id -gn "$(mfaProcessUser)")" "$MFA_DIR/$client.totp"
+	echo "$secret"
+}
+
+# Enroll a client: create its password hash and/or TOTP secret on the server.
+# Usage: enrollClientMfa <client> [generate]
+#   Password source: MFA_PASSWORD, else an interactive prompt, else generated.
+#   "generate" forces a generated password (used when enrolling many clients).
+#   If $3/$4 are "n" the password / secret is left unchanged (partial reset).
+# Sets globals MFA_ENROLL_SECRET / MFA_ENROLL_PASSWORD / MFA_ENROLL_GENERATED for
+# writeMfaEnrollmentFile; callers must clearMfaEnrollment afterwards.
+function enrollClientMfa() {
+	local client="$1" mode="${2:-auto}" do_password="${3:-y}" do_totp="${4:-y}"
+	local password confirm
+	MFA_ENROLL_SECRET=""
+	MFA_ENROLL_PASSWORD=""
+	MFA_ENROLL_GENERATED="n"
+
+	if [[ $do_password == "y" ]]; then
+		if [[ $mode != "generate" ]] && [[ -n ${MFA_PASSWORD:-} ]]; then
+			password="$MFA_PASSWORD"
+		elif [[ $mode != "generate" ]] && [[ -t 0 ]] && [[ -z ${NON_INTERACTIVE_INSTALL:-} ]]; then
+			log_menu ""
+			log_prompt "Choose the MFA login password for $client (8-128 characters)."
+			until is_valid_mfa_password "$password" && [[ $password == "$confirm" ]]; do
+				read -rsp "Password: " password
+				echo
+				read -rsp "Repeat password: " confirm
+				echo
+				if ! is_valid_mfa_password "$password"; then
+					log_warn "The password must be 8-128 printable ASCII characters."
+				elif [[ $password != "$confirm" ]]; then
+					log_warn "The passwords do not match."
+				fi
+			done
+		else
+			password=$(generateMfaPassword)
+			MFA_ENROLL_GENERATED="y"
+		fi
+		writeMfaPassword "$client" "$password"
+		MFA_ENROLL_PASSWORD="$password"
+	fi
+
+	if [[ $do_totp == "y" ]]; then
+		MFA_ENROLL_SECRET=$(writeMfaTotp "$client")
+	fi
+}
+
+# Forget any enrollment secrets held in globals
+function clearMfaEnrollment() {
+	unset MFA_ENROLL_SECRET MFA_ENROLL_PASSWORD MFA_ENROLL_GENERATED
+}
+
+# Write <client>-mfa.txt (and a QR code PNG when qrencode exists) next to the .ovpn
+# Usage: writeMfaEnrollmentFile <client> <ovpn_path>
+function writeMfaEnrollmentFile() {
+	local client="$1" ovpn_path="$2"
+	local base="${ovpn_path%.ovpn}"
+	local txt="${base}-mfa.txt" png="${base}-mfa.png"
+	local owner uri
+	owner=$(getClientOwner "$client")
+
+	(
+		umask 077
+		{
+			echo "OpenVPN MFA enrollment for client: $client"
+			echo ""
+			echo "Login to the VPN with (your VPN app shows these as separate fields):"
+			echo "  Username: $client   <- always the client name, never the password"
+			echo "  Password: your MFA password"
+			echo "  Authenticator code: the current 6-digit code from your authenticator app"
+			if [[ -n $MFA_ENROLL_PASSWORD ]]; then
+				echo ""
+				if [[ $MFA_ENROLL_GENERATED == "y" ]]; then
+					echo "MFA password (generated): $MFA_ENROLL_PASSWORD"
+				else
+					echo "MFA password: the one you chose (not stored in this file)"
+				fi
+			fi
+			if [[ -n $MFA_ENROLL_SECRET ]]; then
+				echo ""
+				echo "Authenticator setup - scan the QR code (-mfa.png) or add manually:"
+				echo "  Secret (base32): $MFA_ENROLL_SECRET"
+				echo "  Type: time-based (TOTP), 6 digits, 30 seconds"
+				echo "  URI: otpauth://totp/OpenVPN:${client}?secret=${MFA_ENROLL_SECRET}&issuer=OpenVPN"
+			fi
+			echo ""
+			echo "Delete this file after you have saved the details."
+		} >"$txt"
+	)
+	setClientConfigPermissions "$txt" "$owner"
+	GENERATED_MFA_PATH="$txt"
+
+	if [[ -n $MFA_ENROLL_SECRET ]] && command -v qrencode &>/dev/null; then
+		uri="otpauth://totp/OpenVPN:${client}?secret=${MFA_ENROLL_SECRET}&issuer=OpenVPN"
+		(
+			umask 077
+			qrencode -o "$png" -s 6 "$uri" 2>/dev/null
+		)
+		[[ -f $png ]] && setClientConfigPermissions "$png" "$owner"
+		# Show it on screen only for a real terminal (never into logs/pipes)
+		if [[ -t 1 ]] && [[ $OUTPUT_FORMAT != "json" ]]; then
+			qrencode -t ANSIUTF8 "$uri" 2>/dev/null
+		fi
+	fi
+}
+
+# Delete a client's server-side MFA data and enrollment files
+function removeClientMfa() {
+	local client="$1"
+	rm -f "$MFA_DIR/$client.totp" "$MFA_DIR/$client.pass"
+	find /home/ -maxdepth 2 \( -name "$client-mfa.txt" -o -name "$client-mfa.png" \) -delete 2>/dev/null
+	rm -f "/root/$client-mfa.txt" "/root/$client-mfa.png"
+}
+
+# True if the client is an active (non-revoked) client
+function clientIsActive() {
+	getActiveClients | grep -qx "$1"
+}
+
+# Reset a client's MFA password and/or authenticator secret
+# Usage: resetClientMfa <client> <reset_totp true|false> <reset_password true|false>
+function resetClientMfa() {
+	local client="$1" reset_totp="$2" reset_password="$3"
+	local do_password=n do_totp=n ovpn_path
+
+	log_header "Reset MFA"
+	clientIsActive "$client" || log_fatal "Client '$client' not found or not valid"
+
+	[[ $reset_password == true ]] && do_password=y
+	[[ $reset_totp == true ]] && do_totp=y
+
+	enrollClientMfa "$client" auto "$do_password" "$do_totp"
+
+	if [[ -n $CLIENT_FILEPATH ]]; then
+		ovpn_path="$CLIENT_FILEPATH"
+	else
+		ovpn_path="$(getHomeDir "$client")/$client.ovpn"
+	fi
+	writeMfaEnrollmentFile "$client" "$ovpn_path"
+	clearMfaEnrollment
+
+	# Cut any session that was opened with the old credentials
+	disconnectClient "$client"
+
+	log_success "MFA credentials reset for $client."
+	log_info "New details were written to $GENERATED_MFA_PATH."
+}
+
+# Enable MFA on an already-installed server (no reinstall, certificates unchanged)
+function enableMfa() {
+	local client backup count=0
+	local -a clients
+
+	log_header "Enable MFA"
+	mfaSupportedOrFatal
+	if isMfaEnabled; then
+		if isMfaLegacyConfig; then
+			upgradeMfaConfig
+			return 0
+		fi
+		log_fatal "MFA is already enabled on this server."
+	fi
+
+	if [[ $CONTINUE != "y" ]]; then
+		log_warn "This restarts OpenVPN (connected clients are dropped)."
+		log_warn "Every existing client gets a new .ovpn, a password and an authenticator secret,"
+		log_warn "and cannot connect again until it imports the new .ovpn and enrolls."
+		read -rp "Continue? [y/n]: " -e -i n CONTINUE
+		if [[ $CONTINUE != "y" ]]; then
+			log_info "Aborted."
+			return 0
+		fi
+	fi
+
+	installMfaPackages
+
+	backup="/etc/openvpn/server/server.conf.bak-mfa-$(date +%Y%m%d-%H%M%S)"
+	run_cmd_fatal "Backing up server.conf" cp -p /etc/openvpn/server/server.conf "$backup"
+	log_info "server.conf backed up to $backup"
+
+	writeMfaServerFiles
+	addMfaServerConfig
+	setClientTemplateMfa on
+
+	# Enrollment must not reuse one password for everybody
+	unset MFA_PASSWORD
+	mapfile -t clients < <(getActiveClients)
+	for client in "${clients[@]}"; do
+		is_valid_client_name "$client" || continue
+		log_info "Enrolling $client..."
+		enrollClientMfa "$client" generate
+		writeClientConfig "$client"
+		writeMfaEnrollmentFile "$client" "$GENERATED_CONFIG_PATH"
+		clearMfaEnrollment
+		count=$((count + 1))
+	done
+
+	restartOpenVPNChecked "$backup"
+
+	log_success "MFA enabled for $count client(s)."
+	log_info "Each client has a new .ovpn and a <name>-mfa.txt with its password and authenticator secret."
+	log_info "Login: username = client name, password = the MFA password, then the 6-digit authenticator code in its own field."
+}
+
+# True when MFA was set up with an older login format ("password+code in one
+# field", or the first separate-field version that lacked the user-name mapping)
+function isMfaLegacyConfig() {
+	isMfaEnabled && ! grep -qF 'openvpn login USERNAME Verification OTP Password PASSWORD' /etc/openvpn/server/server.conf
+}
+
+# Move an older MFA setup to the separate "Authenticator code" field.
+# Existing passwords and authenticator secrets stay valid: users only need the
+# new .ovpn (nothing to re-scan).
+function upgradeMfaConfig() {
+	local client backup
+	local -a clients
+
+	log_info "MFA is enabled with the older single-field login format. Upgrading to a separate authenticator-code field..."
+	if [[ $CONTINUE != "y" ]]; then
+		log_warn "This restarts OpenVPN (connected clients are dropped) and regenerates every client's .ovpn."
+		log_warn "Passwords and authenticator secrets are kept. Clients just need the new .ovpn."
+		read -rp "Continue? [y/n]: " -e -i n CONTINUE
+		if [[ $CONTINUE != "y" ]]; then
+			log_info "Aborted."
+			return 0
+		fi
+	fi
+
+	backup="/etc/openvpn/server/server.conf.bak-mfa-$(date +%Y%m%d-%H%M%S)"
+	run_cmd_fatal "Backing up server.conf" cp -p /etc/openvpn/server/server.conf "$backup"
+	log_info "server.conf backed up to $backup"
+
+	writeMfaServerFiles
+	removeMfaServerConfig
+	addMfaServerConfig
+	setClientTemplateMfa on
+
+	mapfile -t clients < <(getActiveClients)
+	for client in "${clients[@]}"; do
+		is_valid_client_name "$client" || continue
+		log_info "Regenerating $client.ovpn..."
+		writeClientConfig "$client"
+	done
+
+	restartOpenVPNChecked "$backup"
+	log_success "MFA upgraded. Give each client its new .ovpn."
+	log_info "Login: username = client name, password = the MFA password, then the 6-digit authenticator code in its own field."
+}
+
+# Disable MFA (certificate-only authentication again)
+function disableMfa() {
+	local client backup
+	local -a clients
+
+	log_header "Disable MFA"
+	isMfaEnabled || log_fatal "MFA is not enabled on this server."
+
+	if [[ $CONTINUE != "y" ]]; then
+		log_warn "This restarts OpenVPN and removes all MFA passwords and authenticator secrets."
+		read -rp "Continue? [y/n]: " -e -i n CONTINUE
+		if [[ $CONTINUE != "y" ]]; then
+			log_info "Aborted."
+			return 0
+		fi
+	fi
+
+	backup="/etc/openvpn/server/server.conf.bak-mfa-$(date +%Y%m%d-%H%M%S)"
+	run_cmd_fatal "Backing up server.conf" cp -p /etc/openvpn/server/server.conf "$backup"
+	log_info "server.conf backed up to $backup"
+
+	removeMfaServerConfig
+	setClientTemplateMfa off
+
+	mapfile -t clients < <(getActiveClients)
+	for client in "${clients[@]}"; do
+		is_valid_client_name "$client" || continue
+		removeClientMfa "$client"
+	done
+	run_cmd "Removing MFA secrets and scripts" rm -rf "$MFA_DIR" "$MFA_SCRIPTS_DIR"
+	run_cmd "Removing PAM configuration" rm -f "$MFA_PAM_FILE"
+
+	restartOpenVPNChecked "$backup"
+
+	log_success "MFA disabled."
+	log_info "Old .ovpn files that still contain 'auth-user-pass' keep working: the server now ignores the credentials."
+}
+
+# Restart OpenVPN; if it fails to come up, restore server.conf from the backup
+# Usage: restartOpenVPNChecked <backup_path>
+function restartOpenVPNChecked() {
+	local backup="$1"
+	log_info "Restarting OpenVPN..."
+	systemctl restart openvpn-server@server 2>/dev/null
+	sleep 2
+	if systemctl is-active --quiet openvpn-server@server; then
+		return 0
+	fi
+	log_error "OpenVPN failed to start with the new configuration. Restoring $backup..."
+	cp -p "$backup" /etc/openvpn/server/server.conf
+	systemctl restart openvpn-server@server 2>/dev/null
+	log_fatal "Configuration restored. Check 'journalctl -u openvpn-server@server' for the cause."
 }
 
 # Helper function to get valid client names from server.conf fingerprint block
@@ -4244,12 +5054,24 @@ $CLIENT_FINGERPRINT
 
 	log_success "Client $CLIENT added and is valid for $CLIENT_CERT_DURATION_DAYS days."
 
+	# MFA: create the client's password hash and authenticator secret
+	if isMfaEnabled; then
+		enrollClientMfa "$CLIENT"
+	fi
+
 	# Write the .ovpn config file with proper path and permissions
 	writeClientConfig "$CLIENT"
 
 	log_menu ""
 	log_success "The configuration file has been written to $GENERATED_CONFIG_PATH."
 	log_info "Download the .ovpn file and import it in your OpenVPN client."
+
+	if isMfaEnabled; then
+		writeMfaEnrollmentFile "$CLIENT" "$GENERATED_CONFIG_PATH"
+		clearMfaEnrollment
+		log_success "MFA enrollment details were written to $GENERATED_MFA_PATH."
+		log_info "Login: username = $CLIENT, password = the MFA password, then the 6-digit authenticator code in its own field."
+	fi
 }
 
 function revokeClient() {
@@ -4290,6 +5112,12 @@ function revokeClient() {
 	run_cmd "Removing client config from /home" find /home/ -maxdepth 2 -name "$CLIENT.ovpn" -delete
 	run_cmd "Removing client config from /root" rm -f "/root/$CLIENT.ovpn"
 	run_cmd "Removing IP assignment" sed -i "/^$CLIENT,.*/d" /etc/openvpn/server/ipp.txt
+
+	# MFA: drop the client's password hash, authenticator secret and enrollment files
+	if isMfaEnabled; then
+		log_info "Removing MFA credentials for $CLIENT..."
+		removeClientMfa "$CLIENT"
+	fi
 
 	# Disconnect the client if currently connected
 	disconnectClient "$CLIENT"
@@ -4683,6 +5511,16 @@ function removeOpenVPN() {
 		# Cleanup
 		run_cmd "Removing client configs from /home" find /home/ -maxdepth 2 -name "*.ovpn" -delete
 		run_cmd "Removing client configs from /root" find /root/ -maxdepth 1 -name "*.ovpn" -delete
+		# MFA enrollment files hold secrets: remove exactly the ones we created
+		# (must run before /etc/openvpn is deleted, as the client list lives there)
+		if isMfaEnabled; then
+			log_info "Removing MFA credentials..."
+			local mfa_client
+			while read -r mfa_client; do
+				[[ -n $mfa_client ]] && removeClientMfa "$mfa_client"
+			done < <(getActiveClients)
+			run_cmd "Removing MFA PAM configuration" rm -f "$MFA_PAM_FILE"
+		fi
 		run_cmd "Removing /etc/openvpn" rm -rf /etc/openvpn
 		run_cmd "Removing OpenVPN docs" rm -rf /usr/share/doc/openvpn*
 		run_cmd "Removing sysctl config" rm -f /etc/sysctl.d/99-openvpn.conf
@@ -4721,8 +5559,9 @@ function manageMenu() {
 	log_menu "   5) Remove OpenVPN"
 	log_menu "   6) List connected clients"
 	log_menu "   7) Exit"
-	until [[ ${MENU_OPTION:-$menu_option} =~ ^[1-7]$ ]]; do
-		read -rp "Select an option [1-7]: " menu_option
+	log_menu "   8) MFA (enable / disable / reset a client)"
+	until [[ ${MENU_OPTION:-$menu_option} =~ ^[1-8]$ ]]; do
+		read -rp "Select an option [1-8]: " menu_option
 	done
 	menu_option="${MENU_OPTION:-$menu_option}"
 
@@ -4748,6 +5587,43 @@ function manageMenu() {
 		;;
 	7)
 		exit 0
+		;;
+	8)
+		mfaMenu
+		;;
+	esac
+}
+
+function mfaMenu() {
+	local mfa_option
+
+	log_header "MFA"
+	if ! isMfaEnabled; then
+		log_info "MFA is currently disabled."
+		log_menu "   1) Enable MFA"
+		log_menu "   2) Back"
+		until [[ $mfa_option =~ ^[1-2]$ ]]; do
+			read -rp "Select an option [1-2]: " mfa_option
+		done
+		[[ $mfa_option == 1 ]] && enableMfa
+		return
+	fi
+
+	log_info "MFA is currently enabled."
+	log_menu "   1) Reset a client's password / authenticator"
+	log_menu "   2) Disable MFA"
+	log_menu "   3) Back"
+	until [[ $mfa_option =~ ^[1-3]$ ]]; do
+		read -rp "Select an option [1-3]: " mfa_option
+	done
+	case $mfa_option in
+	1)
+		log_prompt "Select the client to reset"
+		selectClient
+		resetClientMfa "$CLIENT" true true
+		;;
+	2)
+		disableMfa
 		;;
 	esac
 }

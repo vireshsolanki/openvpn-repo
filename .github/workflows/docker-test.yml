@@ -127,6 +127,32 @@ jobs:
               name: tls-crypt-v2
               sig: crypt-v2
               key_file: tls-crypt-v2.key
+          # Test MFA (password + TOTP on top of the certificate)
+          - os:
+              name: ubuntu-24.04-mfa
+              image: ubuntu:24.04
+              mfa: true
+            tls:
+              name: tls-crypt-v2
+              sig: crypt-v2
+              key_file: tls-crypt-v2.key
+          - os:
+              name: ubuntu-24.04-fingerprint-mfa
+              image: ubuntu:24.04
+              auth_mode: fingerprint
+              mfa: true
+            tls:
+              name: tls-crypt-v2
+              sig: crypt-v2
+              key_file: tls-crypt-v2.key
+          - os:
+              name: fedora-43-mfa
+              image: fedora:43
+              mfa: true
+            tls:
+              name: tls-crypt-v2
+              sig: crypt-v2
+              key_file: tls-crypt-v2.key
 
     name: ${{ matrix.os.name }}
     steps:
@@ -176,6 +202,7 @@ jobs:
             -e TLS_KEY_FILE=${{ matrix.tls.key_file }} \
             -e CLIENT_IPV6=${{ matrix.os.client_ipv6 && 'y' || 'n' }} \
             -e AUTH_MODE=${{ matrix.os.auth_mode || 'pki' }} \
+            -e MFA=${{ matrix.os.mfa && 'y' || 'n' }} \
             openvpn-server
 
       - name: Wait for server installation and startup

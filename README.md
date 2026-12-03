@@ -64,6 +64,7 @@ That said, OpenVPN still makes sense when you need:
 - Choice to protect clients with a password (private key encryption)
 - Option to allow multiple devices to use the same client profile simultaneously (disables persistent IP addresses)
 - **Peer fingerprint authentication** (OpenVPN 2.6+): Simplified WireGuard-like authentication without a CA
+- **MFA (optional)**: each client also needs a personal password plus a code from an authenticator app (TOTP), on top of its certificate. Can be turned on for a new install or an existing server
 - Many other little things!
 
 ## Compatibility
@@ -178,6 +179,9 @@ Run `./openvpn-install.sh <command> --help` for command-specific options.
 
 # Renew a client certificate
 ./openvpn-install.sh client renew bob --cert-days 365
+
+# Lost phone or forgotten password? (only when MFA is enabled)
+./openvpn-install.sh client reset-mfa alice
 ```
 
 List all clients:
@@ -228,6 +232,10 @@ $ ./openvpn-install.sh client list --format json | jq
 # Renew server certificate
 ./openvpn-install.sh server renew
 
+# Require password + authenticator code on top of the certificate (existing server)
+./openvpn-install.sh server mfa enable
+./openvpn-install.sh server mfa disable
+
 # Uninstall OpenVPN
 ./openvpn-install.sh uninstall
 ```
@@ -270,6 +278,9 @@ The `install` command supports many options for customization:
 # Split tunnel with a comma-separated list (IPv4 and IPv6)
 ./openvpn-install.sh install --routes 10.0.0.0/8,fd00::/64
 
+# Split tunnel to reach a cloud VPC, leaving the client's DNS and internet untouched
+./openvpn-install.sh install --split-tunnel --route 10.192.0.0/16 --dns none
+
 # Enable dual-stack (IPv4 + IPv6) for clients
 ./openvpn-install.sh install --client-ipv4 --client-ipv6
 
@@ -281,6 +292,9 @@ The `install` command supports many options for customization:
 
 # Custom IPv6 subnet for dual-stack setup
 ./openvpn-install.sh install --client-ipv6 --subnet-ipv6 fd00:1234:5678::
+
+# Require a password + authenticator code (MFA) in addition to the certificate
+./openvpn-install.sh install --mfa
 
 # Skip initial client creation
 ./openvpn-install.sh install --no-client
@@ -321,7 +335,7 @@ The `install` command supports many options for customization:
 
 **DNS Options:**
 
-- `--dns <provider>` - DNS provider (default: `cloudflare`). Options: `system`, `unbound`, `cloudflare`, `quad9`, `quad9-uncensored`, `fdn`, `dnswatch`, `opendns`, `google`, `yandex`, `adguard`, `nextdns`, `custom`
+- `--dns <provider>` - DNS provider (default: `cloudflare`). Options: `system`, `unbound`, `cloudflare`, `quad9`, `quad9-uncensored`, `fdn`, `dnswatch`, `opendns`, `google`, `yandex`, `adguard`, `nextdns`, `custom`, `none`. `none` pushes no DNS so clients keep their own resolver - a common choice with `--split-tunnel`
 - `--dns-primary <ip>` - Custom primary DNS (requires `--dns custom`)
 - `--dns-secondary <ip>` - Custom secondary DNS (requires `--dns custom`)
 
@@ -379,6 +393,37 @@ done < users.txt
 # Get connected clients as JSON
 ./openvpn-install.sh server status --format json
 ```
+
+#### MFA (password + authenticator app)
+
+With MFA on, a stolen `.ovpn` file is not enough to connect. Every client needs three things: its certificate, a personal password, and the current 6-digit code from an authenticator app (Google Authenticator, Authy, 1Password, ...).
+
+```bash
+# New server
+./openvpn-install.sh install --mfa
+
+# Existing server (no reinstall, certificates stay the same)
+./openvpn-install.sh server mfa enable
+```
+
+For each client the script writes `<name>-mfa.txt` next to the `.ovpn` file (and `<name>-mfa.png`, a QR code, when `qrencode` is installed). Scan the QR code or type in the secret, then delete the file.
+
+When connecting, the OpenVPN client shows three fields:
+
+- **Username**: the client name (it must match the certificate). This is *not* the password.
+- **Password**: your MFA password
+- **Authenticator code**: the current 6-digit code from your authenticator app
+
+OpenVPN Connect (Windows, macOS, iOS, Android), OpenVPN GUI (Windows) and Tunnelblick (macOS) show the code as its own box. The Linux command-line client asks for it right after the password.
+
+Notes:
+
+- Enabling MFA on an existing server restarts OpenVPN and gives every client a new `.ovpn`. Clients must import it and enroll before they can connect again.
+- Running `server mfa enable` on a server that has the older single-field MFA setup upgrades it in place: passwords and authenticator secrets are kept, clients only need the new `.ovpn`.
+- A client that cannot show the authenticator-code field (very old or minimal OpenVPN apps) cannot log in.
+- Secrets are checked on the server. Passwords are stored as SHA-512 hashes, never in clear text.
+- The server clock must be accurate (use NTP), otherwise codes are rejected.
+- Not available on Amazon Linux 2023 (no authenticator PAM module is packaged for it).
 
 ## Fork
 
