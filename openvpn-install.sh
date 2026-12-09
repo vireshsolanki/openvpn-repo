@@ -2791,7 +2791,7 @@ function installQuestions() {
 	log_prompt "The git repository is available at: https://github.com/vireshsolanki/openvpn-repo"
 
 	log_prompt "I need to ask you a few questions before starting the setup."
-	log_prompt "You can leave the default options and just press enter if you are okay with them."
+	log_prompt "The answer shown in each question is the recommended one. Just press Enter to accept it."
 
 	# ==========================================================================
 	# Step 1: Detect server IP addresses
@@ -3031,8 +3031,20 @@ function installQuestions() {
 		PROTOCOL="tcp"
 		;;
 	esac
-	log_menu ""
-	log_prompt "What DNS resolvers do you want to use with the VPN?"
+	# Optional: use the DNS resolver of a private network (for example an AWS VPC).
+	# Asked before the DNS list because it works the same with full and split tunnel.
+	if [[ -z ${DNS:-} ]] && [[ -z ${VPC_CIDR:-} ]]; then
+		log_menu ""
+		log_prompt "Optional: do you have a private network (for example an AWS VPC) whose DNS resolver clients should use?"
+		log_prompt "This lets names that point to private IPs resolve. It works with full and split tunnel."
+		local use_vpc=""
+		prompt_yes_no "Use a private network's DNS resolver?" "n" use_vpc
+		[[ $use_vpc == "y" ]] && DNS=vpc
+	fi
+	if [[ ${DNS:-} != "vpc" ]]; then
+		log_menu ""
+		log_prompt "What DNS resolvers do you want to use with the VPN?"
+	fi
 	local dns_labels=("Current system resolvers (from /etc/resolv.conf)" "Self-hosted DNS Resolver (Unbound)" "Cloudflare (Anycast: worldwide)" "Quad9 (Anycast: worldwide)" "Quad9 uncensored (Anycast: worldwide)" "FDN (France)" "DNS.WATCH (Germany)" "OpenDNS (Anycast: worldwide)" "Google (Anycast: worldwide)" "Yandex Basic (Russia)" "AdGuard DNS (Anycast: worldwide)" "NextDNS (Anycast: worldwide)" "Custom" "None (push no DNS - clients keep their own resolver)" "VPC / private network resolver (AWS: network address + 2)")
 	local dns_valid=false
 	until [[ $dns_valid == true ]]; do
@@ -3198,13 +3210,13 @@ function installQuestions() {
 		;;
 	esac
 	log_menu ""
-	log_prompt "Multi-factor authentication (MFA)"
+	log_prompt "Multi-factor authentication (MFA) - recommended"
 	log_prompt "Require each client to enter a password + an authenticator app code (TOTP) in addition to its certificate?"
 	if [[ $OS == "amzn2023" ]]; then
 		log_warn "MFA is not supported on Amazon Linux 2023 (no authenticator PAM module). Skipping."
 		MFA=n
 	else
-		prompt_yes_no "Enable MFA?" "n" MFA
+		prompt_yes_no "Enable MFA?" "y" MFA
 	fi
 	log_menu ""
 	log_prompt "Do you want to customize encryption settings?"
@@ -4245,7 +4257,9 @@ verb 3"
 		fi
 	else
 		log_info "Generating first client certificate..."
+		CLIENT_NAME_DEFAULT="client"
 		newClient
+		unset CLIENT_NAME_DEFAULT
 		# In fingerprint mode, start service now that we have at least one fingerprint
 		if [[ $AUTH_MODE == "fingerprint" ]]; then
 			run_cmd "Starting OpenVPN service" systemctl restart openvpn-server@server
@@ -4766,18 +4780,26 @@ function enrollClientMfa() {
 			password="$MFA_PASSWORD"
 		elif [[ $mode != "generate" ]] && [[ -t 0 ]] && [[ -z ${NON_INTERACTIVE_INSTALL:-} ]]; then
 			log_menu ""
-			log_prompt "Choose the MFA login password for $client (8-128 characters)."
-			until is_valid_mfa_password "$password" && [[ $password == "$confirm" ]]; do
-				read -rsp "Password: " password
-				echo
-				read -rsp "Repeat password: " confirm
-				echo
-				if ! is_valid_mfa_password "$password"; then
-					log_warn "The password must be 8-128 printable ASCII characters."
-				elif [[ $password != "$confirm" ]]; then
-					log_warn "The passwords do not match."
-				fi
-			done
+			log_prompt "MFA password for $client: type one (8-128 characters), or press Enter to generate a strong one."
+			read -rsp "Password (Enter to generate one): " password
+			echo
+			if [[ -z $password ]]; then
+				password=$(generateMfaPassword)
+				MFA_ENROLL_GENERATED="y"
+			else
+				while true; do
+					if ! is_valid_mfa_password "$password"; then
+						log_warn "The password must be 8-128 printable ASCII characters."
+					else
+						read -rsp "Repeat password: " confirm
+						echo
+						[[ $password == "$confirm" ]] && break
+						log_warn "The passwords do not match."
+					fi
+					read -rsp "Password: " password
+					echo
+				done
+			fi
 		else
 			password=$(generateMfaPassword)
 			MFA_ENROLL_GENERATED="y"
@@ -5442,7 +5464,7 @@ function newClient() {
 		log_prompt "Tell me a name for the client."
 		log_prompt "The name must consist of alphanumeric characters, underscores, or dashes (max $MAX_CLIENT_NAME_LENGTH characters)."
 		until is_valid_client_name "$CLIENT"; do
-			read -rp "Client name: " -e CLIENT
+			read -rp "Client name: " -e -i "${CLIENT_NAME_DEFAULT:-}" CLIENT
 		done
 	fi
 

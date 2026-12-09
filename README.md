@@ -130,7 +130,7 @@ This will guide you through installation and client management.
 
 Each client gets its own folder in your home directory, for example `~/openvpn-clients/alice/`, containing `alice.ovpn` (and, with MFA, `alice-mfa.txt` and `alice-mfa.png`). Download the files from your server (using `scp` for example) and connect using your favorite OpenVPN client.
 
-Running `./openvpn-install.sh` without any command opens a guided menu. During installation it asks, among other things, for full or split tunnel and whether to enable MFA.
+Running `./openvpn-install.sh` without any command opens a guided menu. During installation it asks, among other things, for full or split tunnel and whether to enable MFA. The answer shown in each question is the recommended one, so pressing Enter all the way through gives a working setup: UDP on port 1194, full tunnel, Cloudflare DNS and MFA on. The first client is called `client`, and if you press Enter at the MFA password question a strong one is generated and shown once.
 
 If you have any question, head to the [FAQ](#faq) first. And if you need help, you can open an [issue](https://github.com/vireshsolanki/openvpn-repo/issues). Please search existing issues first.
 
@@ -441,7 +441,7 @@ Notes:
 
 If a domain such as `app.example.com` points to a private IP, clients must use a DNS server that returns it:
 
-- `--vpc-cidr 10.19.0.0/16` is the shortest way on AWS (or any private network). The script works out the resolver (the network address + 2, here `10.19.0.2`), pushes it to clients, and with split tunnel also routes the range. The installer menu asks for it under the DNS options.
+- `--vpc-cidr 10.19.0.0/16` is the shortest way on AWS (or any private network). The script works out the resolver (the network address + 2, here `10.19.0.2`), pushes it to clients, and with split tunnel also routes the range. The installer asks whether you want it (an optional yes/no) and it works with both full and split tunnel. With full tunnel the range does not need a route, as everything already goes through the VPN.
 - To change this on a server that is already running: `./openvpn-install.sh server dns vpc 10.19.0.0/16`, or menu option 8. This restarts OpenVPN; clients get the new DNS when they reconnect.
 - `--dns system` pushes the server network's resolver (on AWS, the VPC resolver). With split tunnel, make sure that resolver is inside your `--route` networks; the installer warns if it is not.
 - `--dns unbound` drops private IPs for public domains (DNS rebinding protection). Allow yours with `--private-domain example.com` at install time, `./openvpn-install.sh server dns add example.com` later, or menu option 8.
