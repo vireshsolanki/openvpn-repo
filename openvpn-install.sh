@@ -234,11 +234,16 @@ show_install_help() {
 			--dns <provider>      DNS provider (default: cloudflare)
 				Providers: system, unbound, cloudflare, quad9, quad9-uncensored,
 				fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom,
-				none (push no DNS - clients keep their own resolver; useful for split tunnel)
+				none (push no DNS - clients keep their own resolver; useful for split tunnel),
+				vpc (the resolver of your private network, see --vpc-cidr)
 			--dns-primary <ip>    Custom primary DNS (requires --dns custom)
 			--dns-secondary <ip>  Custom secondary DNS (optional)
 			--private-domain <d>  Optional, repeatable, needs --dns unbound: let this
 				domain resolve to private IPs (e.g. example.com)
+			--vpc-cidr <cidr>     Your VPC / private network, e.g. 10.19.0.0/16. Clients
+				get its DNS resolver (network address + 2, as on AWS) and, with
+				split tunnel, its range is routed automatically. Implies --dns vpc
+			--vpc-dns <ip>        Resolver inside that network, if it is not network address + 2
 
 		Security Options:
 			--cipher <cipher>     Data channel cipher (default: AES-128-GCM)
@@ -451,8 +456,14 @@ show_server_dns_help() {
 		returned for public domains (DNS rebinding protection).
 
 		Usage: $SCRIPT_NAME server dns <list|add|remove> [domain]
+			$SCRIPT_NAME server dns vpc <cidr> [resolver-ip] [--force]
+
+		vpc  Point clients at the DNS resolver of your VPC / private network. The
+			resolver defaults to network address + 2 (AWS), e.g. 10.19.0.2 for
+			10.19.0.0/16. Restarts OpenVPN; clients get it when they reconnect.
 
 		Examples:
+			$SCRIPT_NAME server dns vpc 10.19.0.0/16
 			$SCRIPT_NAME server dns add example.com
 			$SCRIPT_NAME server dns list
 			$SCRIPT_NAME server dns remove example.com
@@ -518,7 +529,7 @@ requireNoOpenVPN() {
 # Parse DNS provider string to DNS number
 parse_dns_provider() {
 	case "$1" in
-	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom | none)
+	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom | none | vpc)
 		DNS="$1"
 		;;
 	*) log_fatal "Invalid DNS provider: $1. See '$SCRIPT_NAME install --help' for valid providers." ;;
@@ -550,7 +561,7 @@ parse_curve() {
 readonly PROTOCOLS=("udp" "tcp")
 
 # DNS providers (use string names)
-readonly DNS_PROVIDERS=("system" "unbound" "cloudflare" "quad9" "quad9-uncensored" "fdn" "dnswatch" "opendns" "google" "yandex" "adguard" "nextdns" "custom" "none")
+readonly DNS_PROVIDERS=("system" "unbound" "cloudflare" "quad9" "quad9-uncensored" "fdn" "dnswatch" "opendns" "google" "yandex" "adguard" "nextdns" "custom" "none" "vpc")
 
 # Cipher options
 readonly CIPHERS=("AES-128-GCM" "AES-192-GCM" "AES-256-GCM" "AES-128-CBC" "AES-192-CBC" "AES-256-CBC" "CHACHA20-POLY1305")
@@ -626,6 +637,8 @@ set_installation_defaults() {
 	# Optional extras
 	PRIVATE_DOMAINS="${PRIVATE_DOMAINS:-}" # domains Unbound may resolve to private IPs
 	LINUX_DNS="${LINUX_DNS:-n}"            # also write a Linux profile that applies VPN DNS
+	VPC_CIDR="${VPC_CIDR:-}"               # private network / VPC range, e.g. 10.19.0.0/16
+	VPC_DNS="${VPC_DNS:-}"                 # its resolver (default: network address + 2)
 
 	# Derive CC_CIPHER from CERT_TYPE if not set
 	if [[ -z $CC_CIPHER ]]; then
@@ -798,6 +811,63 @@ validate_client_name() {
 	fi
 }
 
+# IPv4 address check (non-fatal, returns true/false)
+is_valid_ipv4() {
+	local re='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$'
+	[[ $1 =~ $re ]] || return 1
+	local o
+	for o in "${BASH_REMATCH[@]:1}"; do
+		((10#$o <= 255)) || return 1
+	done
+}
+
+ipv4_to_int() {
+	local a b c d
+	IFS=. read -r a b c d <<<"$1"
+	echo $(((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d))
+}
+
+int_to_ipv4() {
+	echo "$((($1 >> 24) & 255)).$((($1 >> 16) & 255)).$((($1 >> 8) & 255)).$(($1 & 255))"
+}
+
+# Network address of an IPv4 CIDR: 10.19.5.7/16 -> 10.19.0.0
+cidr_network() {
+	local len="${1#*/}" mask
+	mask=$(((0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF))
+	int_to_ipv4 $(($(ipv4_to_int "${1%/*}") & mask))
+}
+
+# The AWS VPC resolver is the network address + 2: 10.19.0.0/16 -> 10.19.0.2
+vpc_resolver_for_cidr() {
+	int_to_ipv4 $(($(ipv4_to_int "$(cidr_network "$1")") + 2))
+}
+
+# Exit with an error unless $1 is an IPv4 CIDR a VPC / private network could have
+validate_vpc_cidr() {
+	local cidr="$1"
+	validate_cidr "$cidr"
+	[[ ${cidr%/*} != *:* ]] || log_fatal "The VPC range must be IPv4, for example 10.19.0.0/16."
+	((${cidr#*/} >= 8 && ${cidr#*/} <= 28)) || log_fatal "The VPC range prefix must be between /8 and /28 (a VPC is /16 to /28)."
+}
+
+# With a VPC range: tidy it up, work out its resolver (--dns vpc) and, in split
+# tunnel, route the range so the resolver and the network are reachable.
+applyVpcDefaults() {
+	if [[ -z ${VPC_CIDR:-} ]]; then
+		[[ ${DNS:-} == "vpc" ]] && log_fatal "--dns vpc needs your network range. Use --vpc-cidr, for example 10.19.0.0/16."
+		return 0
+	fi
+	validate_vpc_cidr "$VPC_CIDR"
+	VPC_CIDR="$(cidr_network "$VPC_CIDR")/${VPC_CIDR#*/}"
+	if [[ ${DNS:-} == "vpc" ]]; then
+		VPC_DNS="${VPC_DNS:-$(vpc_resolver_for_cidr "$VPC_CIDR")}"
+	fi
+	if [[ ${TUNNEL_MODE:-full} == "split" ]] && [[ ",${VPN_ROUTES:-}," != *",$VPC_CIDR,"* ]]; then
+		VPN_ROUTES="${VPN_ROUTES:+$VPN_ROUTES,}$VPC_CIDR"
+	fi
+}
+
 # A DNS domain name such as example.com (non-fatal, returns true/false)
 is_valid_domain() {
 	local re='^([a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?\.)+[a-zA-Z]{2,63}$'
@@ -830,8 +900,8 @@ validate_configuration() {
 
 	# Validate DNS
 	case "$DNS" in
-	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom | none) ;;
-	*) log_fatal "Invalid DNS provider: $DNS. Valid providers: system, unbound, cloudflare, quad9, quad9-uncensored, fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom, none" ;;
+	system | unbound | cloudflare | quad9 | quad9-uncensored | fdn | dnswatch | opendns | google | yandex | adguard | nextdns | custom | none | vpc) ;;
+	*) log_fatal "Invalid DNS provider: $DNS. Valid providers: system, unbound, cloudflare, quad9, quad9-uncensored, fdn, dnswatch, opendns, google, yandex, adguard, nextdns, custom, none, vpc" ;;
 	esac
 
 	# Validate CERT_TYPE
@@ -1243,6 +1313,17 @@ cmd_install() {
 			DNS2="$2"
 			shift 2
 			;;
+		--vpc-cidr)
+			[[ -z "${2:-}" ]] && log_fatal "--vpc-cidr requires an argument"
+			VPC_CIDR="$2"
+			shift 2
+			;;
+		--vpc-dns)
+			[[ -z "${2:-}" ]] && log_fatal "--vpc-dns requires an argument"
+			is_valid_ipv4 "$2" || log_fatal "Invalid --vpc-dns: $2"
+			VPC_DNS="$2"
+			shift 2
+			;;
 		--private-domain)
 			[[ -z "${2:-}" ]] && log_fatal "--private-domain requires an argument"
 			is_valid_domain "$2" || log_fatal "Invalid domain: $2"
@@ -1394,6 +1475,11 @@ cmd_install() {
 		log_fatal "--dns-primary and --dns-secondary require --dns custom"
 	fi
 
+	# A VPC range on its own means "use that network's resolver"
+	if [[ -n "${VPC_CIDR:-}" ]] && [[ -z "${DNS:-}" ]]; then
+		DNS=vpc
+	fi
+
 	# Check if already installed
 	requireNoOpenVPN
 
@@ -1428,6 +1514,10 @@ cmd_install() {
 
 		# Set all defaults for any unset values
 		set_installation_defaults
+
+		# VPC range: derive the resolver and add the route (before validation, so
+		# split tunnel needs no separate --route)
+		applyVpcDefaults
 
 		# Validate configuration values (catches invalid env vars)
 		validate_configuration
@@ -1906,11 +1996,26 @@ cmd_server_dns() {
 		show_server_dns_help
 		exit 0
 		;;
-	list | add | remove) ;;
-	*) log_fatal "Unknown action: $action. Use 'list', 'add' or 'remove'." ;;
+	list | add | remove | vpc) ;;
+	*) log_fatal "Unknown action: $action. Use 'list', 'add', 'remove' or 'vpc'." ;;
 	esac
 
 	requireOpenVPN
+
+	if [[ $action == "vpc" ]]; then
+		local -a vpc_args=()
+		while [[ $# -gt 0 ]]; do
+			case "$1" in
+			-f | --force) CONTINUE=y ;;
+			*) vpc_args+=("$1") ;;
+			esac
+			shift
+		done
+		[[ -n ${vpc_args[0]:-} ]] || log_fatal "VPC range required, for example: $SCRIPT_NAME server dns vpc 10.19.0.0/16"
+		setPrivateResolver "${vpc_args[0]}" "${vpc_args[1]:-}"
+		exit 0
+	fi
+
 	requireUnboundDns || log_fatal "This server does not use the Unbound DNS option, so no private-IP filtering applies and there is nothing to allow."
 
 	if [[ $action == "list" ]]; then
@@ -2354,6 +2459,7 @@ function warnDnsRouting() {
 		return 0
 		;;
 	unbound) return 0 ;; # the resolver is inside the VPN subnet
+	vpc) return 0 ;;     # its range is routed automatically
 	system)
 		grep -q "127.0.0.53" /etc/resolv.conf && resolv_conf=/run/systemd/resolve/resolv.conf
 		resolvers=$(sed -ne 's/^nameserver[[:space:]]\+\([0-9.]\+\)$/\1/p' "$resolv_conf")
@@ -2404,6 +2510,49 @@ function showPrivateDomains() {
 	for domain in $domains; do
 		log_menu "   $domain"
 	done
+}
+
+# Point an existing server's clients at a private network's DNS resolver.
+# Usage: setPrivateResolver <cidr> [resolver_ip]
+function setPrivateResolver() {
+	local cidr="$1" resolver="${2:-}" conf=/etc/openvpn/server/server.conf backup net mask
+
+	validate_vpc_cidr "$cidr"
+	cidr="$(cidr_network "$cidr")/${cidr#*/}"
+	[[ -n $resolver ]] || resolver=$(vpc_resolver_for_cidr "$cidr")
+	is_valid_ipv4 "$resolver" || log_fatal "Invalid resolver address: $resolver"
+	ipv4InCidr "$resolver" "$cidr" || log_warn "$resolver is outside $cidr. Make sure clients can reach it."
+
+	log_header "Private DNS resolver"
+	log_info "Clients will use DNS server $resolver (network $cidr)."
+	if [[ ${CONTINUE:-} != "y" ]]; then
+		log_warn "This restarts OpenVPN. Connected clients are dropped and get the new DNS when they reconnect."
+		read -rp "Continue? [y/n]: " -e -i n CONTINUE
+		if [[ $CONTINUE != "y" ]]; then
+			log_info "Aborted."
+			return 0
+		fi
+	fi
+
+	backup="/etc/openvpn/server/server.conf.bak-dns-$(date +%Y%m%d-%H%M%S)"
+	run_cmd_fatal "Backing up server.conf" cp -p "$conf" "$backup"
+	log_info "server.conf backed up to $backup"
+
+	sed -i '/^push "dhcp-option DNS /d' "$conf"
+	echo "push \"dhcp-option DNS $resolver\"" >>"$conf"
+
+	# Split tunnel (no redirect-gateway): the range must be routed too
+	if ! grep -q '^push "redirect-gateway' "$conf"; then
+		net="${cidr%/*}"
+		mask=$(cidr_to_netmask "${cidr#*/}")
+		if ! grep -qF "push \"route $net $mask\"" "$conf"; then
+			echo "push \"route $net $mask\"" >>"$conf"
+			log_info "Added route $cidr (split tunnel)."
+		fi
+	fi
+
+	restartOpenVPNChecked "$backup"
+	log_success "Clients now get DNS server $resolver."
 }
 
 # Usage: writePrivateDomains [domain...]  (no domains removes the file)
@@ -2884,7 +3033,7 @@ function installQuestions() {
 	esac
 	log_menu ""
 	log_prompt "What DNS resolvers do you want to use with the VPN?"
-	local dns_labels=("Current system resolvers (from /etc/resolv.conf)" "Self-hosted DNS Resolver (Unbound)" "Cloudflare (Anycast: worldwide)" "Quad9 (Anycast: worldwide)" "Quad9 uncensored (Anycast: worldwide)" "FDN (France)" "DNS.WATCH (Germany)" "OpenDNS (Anycast: worldwide)" "Google (Anycast: worldwide)" "Yandex Basic (Russia)" "AdGuard DNS (Anycast: worldwide)" "NextDNS (Anycast: worldwide)" "Custom" "None (push no DNS - clients keep their own resolver)")
+	local dns_labels=("Current system resolvers (from /etc/resolv.conf)" "Self-hosted DNS Resolver (Unbound)" "Cloudflare (Anycast: worldwide)" "Quad9 (Anycast: worldwide)" "Quad9 uncensored (Anycast: worldwide)" "FDN (France)" "DNS.WATCH (Germany)" "OpenDNS (Anycast: worldwide)" "Google (Anycast: worldwide)" "Yandex Basic (Russia)" "AdGuard DNS (Anycast: worldwide)" "NextDNS (Anycast: worldwide)" "Custom" "None (push no DNS - clients keep their own resolver)" "VPC / private network resolver (AWS: network address + 2)")
 	local dns_valid=false
 	until [[ $dns_valid == true ]]; do
 		select_with_labels "DNS" dns_labels DNS_PROVIDERS "cloudflare" DNS
@@ -2905,6 +3054,25 @@ function installQuestions() {
 			else
 				dns_valid=true
 			fi
+		elif [[ $DNS == "vpc" ]]; then
+			log_menu ""
+			log_prompt "Enter the range of your VPC / private network, e.g. 10.19.0.0/16."
+			local vpc_ok=false vpc_default
+			until [[ $vpc_ok == true ]]; do
+				read -rp "Network range: " -e -i "${VPC_CIDR:-}" VPC_CIDR
+				if (validate_vpc_cidr "$VPC_CIDR") 2>/dev/null; then
+					vpc_ok=true
+				else
+					log_warn "Not a valid IPv4 range (for example 10.19.0.0/16, prefix /8 to /28)."
+				fi
+			done
+			VPC_CIDR="$(cidr_network "$VPC_CIDR")/${VPC_CIDR#*/}"
+			vpc_default=$(vpc_resolver_for_cidr "$VPC_CIDR")
+			log_prompt "On AWS the DNS resolver of a VPC is the network address + 2."
+			until is_valid_ipv4 "${VPC_DNS:-}"; do
+				read -rp "DNS resolver: " -e -i "${VPC_DNS:-$vpc_default}" VPC_DNS
+			done
+			dns_valid=true
 		elif [[ $DNS == "custom" ]]; then
 			until [[ $DNS1 =~ ^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$ ]]; do
 				read -rp "Primary DNS: " -e DNS1
@@ -2976,6 +3144,9 @@ function installQuestions() {
 		log_prompt "Enter the networks (CIDR) that should be routed through the VPN."
 		log_menu "   Separate multiple networks with commas or spaces."
 		log_menu "   Examples: 192.168.1.0/24,10.0.0.0/8 or fd00::/64"
+		if [[ -n ${VPC_CIDR:-} ]]; then
+			log_menu "   Your network $VPC_CIDR is added automatically; press Enter to add nothing else."
+		fi
 		local routes_valid=false routes_input routes_arr
 		until [[ $routes_valid == true ]]; do
 			read -rp "VPN routes: " -e routes_input
@@ -2986,6 +3157,10 @@ function installQuestions() {
 				echo "${routes_arr[*]}"
 			)
 			if [[ -z $VPN_ROUTES ]]; then
+				if [[ -n ${VPC_CIDR:-} ]]; then
+					routes_valid=true
+					continue
+				fi
 				log_warn "At least one network is required for split tunnel mode."
 				continue
 			fi
@@ -3208,6 +3383,7 @@ function installQuestions() {
 		select_with_labels "Control channel security" tls_sig_labels TLS_SIG_MODES "crypt-v2" TLS_SIG
 	fi
 	log_menu ""
+	applyVpcDefaults
 	warnDnsRouting
 	log_prompt "Okay, that was all I needed. We are ready to setup your OpenVPN server now."
 	log_prompt "You will be able to generate a client at the end of the installation."
@@ -3238,6 +3414,7 @@ function installOpenVPN() {
 		log_info "  TUNNEL_MODE=$TUNNEL_MODE"
 		[[ $TUNNEL_MODE == "split" ]] && log_info "  VPN_ROUTES=$VPN_ROUTES"
 		log_info "  DNS=$DNS"
+		[[ -n ${VPC_CIDR:-} ]] && log_info "  VPC_CIDR=$VPC_CIDR VPC_DNS=${VPC_DNS:-}"
 		[[ -n $MTU ]] && log_info "  MTU=$MTU"
 		log_info "  MULTI_CLIENT=$MULTI_CLIENT"
 		log_info "  AUTH_MODE=$AUTH_MODE"
@@ -3506,6 +3683,10 @@ topology subnet" >>/etc/openvpn/server/server.conf
 
 	# DNS resolvers
 	case $DNS in
+	vpc)
+		echo "push \"dhcp-option DNS $VPC_DNS\"" >>/etc/openvpn/server/server.conf
+		log_info "DNS: private resolver $VPC_DNS (network $VPC_CIDR)"
+		;;
 	none)
 		# Push nothing: clients keep whatever resolver they already use. Common
 		# for split tunnel, where only some traffic goes through the VPN.
@@ -5899,7 +6080,7 @@ function manageMenu() {
 	log_menu "   5) Remove OpenVPN"
 	log_menu "   6) List connected clients"
 	log_menu "   7) MFA (enable / disable / reset a user)"
-	log_menu "   8) Private domains (DNS, optional)"
+	log_menu "   8) DNS settings (private network resolver, private domains)"
 	log_menu "   9) Exit"
 	until [[ ${MENU_OPTION:-$menu_option} =~ ^[1-9]$ ]]; do
 		read -rp "Select an option [1-9]: " menu_option
@@ -5939,27 +6120,40 @@ function manageMenu() {
 }
 
 function dnsMenu() {
-	local dns_option domain
+	local dns_option domain cidr resolver
 
-	log_header "Private domains"
+	log_header "DNS settings"
+	requireUnboundDns && showPrivateDomains
+	log_menu "   1) Use a private network's DNS resolver (VPC)"
+	log_menu "   2) Allow a domain to resolve to private IPs (Unbound only)"
+	log_menu "   3) Remove an allowed domain (Unbound only)"
+	log_menu "   4) Back"
+	until [[ $dns_option =~ ^[1-4]$ ]]; do
+		read -rp "Select an option [1-4]: " dns_option
+	done
+	[[ $dns_option == 4 ]] && return
+
+	if [[ $dns_option == 1 ]]; then
+		log_prompt "Enter the range of your VPC / private network, e.g. 10.19.0.0/16."
+		until [[ -n $cidr ]] && (validate_vpc_cidr "$cidr") 2>/dev/null; do
+			read -rp "Network range: " -e cidr
+		done
+		resolver=$(vpc_resolver_for_cidr "$(cidr_network "$cidr")/${cidr#*/}")
+		log_prompt "On AWS the DNS resolver of a VPC is the network address + 2."
+		read -rp "DNS resolver: " -e -i "$resolver" resolver
+		setPrivateResolver "$cidr" "$resolver"
+		return
+	fi
+
 	if ! requireUnboundDns; then
 		log_info "Only needed with the Unbound DNS option, which this server does not use."
 		log_info "Your DNS option already returns private IPs for your domains."
 		return
 	fi
-	showPrivateDomains
-	log_menu "   1) Allow a domain"
-	log_menu "   2) Remove a domain"
-	log_menu "   3) Back"
-	until [[ $dns_option =~ ^[1-3]$ ]]; do
-		read -rp "Select an option [1-3]: " dns_option
-	done
-	[[ $dns_option == 3 ]] && return
-
 	until is_valid_domain "$domain"; do
 		read -rp "Domain (e.g. example.com): " domain
 	done
-	if [[ $dns_option == 1 ]]; then
+	if [[ $dns_option == 2 ]]; then
 		changePrivateDomain add "$domain"
 	else
 		changePrivateDomain remove "$domain"

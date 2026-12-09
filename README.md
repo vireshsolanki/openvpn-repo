@@ -441,6 +441,8 @@ Notes:
 
 If a domain such as `app.example.com` points to a private IP, clients must use a DNS server that returns it:
 
+- `--vpc-cidr 10.19.0.0/16` is the shortest way on AWS (or any private network). The script works out the resolver (the network address + 2, here `10.19.0.2`), pushes it to clients, and with split tunnel also routes the range. The installer menu asks for it under the DNS options.
+- To change this on a server that is already running: `./openvpn-install.sh server dns vpc 10.19.0.0/16`, or menu option 8. This restarts OpenVPN; clients get the new DNS when they reconnect.
 - `--dns system` pushes the server network's resolver (on AWS, the VPC resolver). With split tunnel, make sure that resolver is inside your `--route` networks; the installer warns if it is not.
 - `--dns unbound` drops private IPs for public domains (DNS rebinding protection). Allow yours with `--private-domain example.com` at install time, `./openvpn-install.sh server dns add example.com` later, or menu option 8.
 - Split tunnel with `--dns none` leaves clients on their own resolver; many routers drop such answers.
